@@ -1,0 +1,91 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+  html.light {
+    color-scheme: light;
+  }
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    @apply font-sans text-[13.5px] leading-normal;
+    background:
+      radial-gradient(1200px 600px at 12% -10%, rgba(61, 219, 217, 0.06), transparent 60%),
+      radial-gradient(900px 500px at 100% 0%, rgba(99, 102, 241, 0.05), transparent 55%),
+      #07080b;
+  }
+  ::selection {
+    background: rgba(61, 219, 217, 0.25);
+  }
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #232936;
+    border-radius: 8px;
+    border: 2px solid #07080b;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: #313a4b;
+  }
+  input,
+  select,
+  textarea,
+  button {
+    font: inherit;
+  }
+  :focus-visible {
+    outline: 2px solid rgba(61, 219, 217, 0.55);
+    outline-offset: 1px;
+  }
+}
+
+@layer components {
+  .panel {
+    @apply rounded-xl border border-white/[0.06] bg-ink-900/80 shadow-panel backdrop-blur-[2px];
+  }
+  .panel-hover {
+    @apply transition-colors hover:border-white/[0.11];
+  }
+  .label {
+    @apply text-2xs font-medium uppercase tracking-[0.14em] text-slate-500;
+  }
+  .field {
+    @apply w-full rounded-lg border border-white/[0.07] bg-ink-850 px-3 py-2 text-[13px] text-slate-200
+      placeholder:text-slate-600 focus:border-accent/50 focus:outline-none;
+  }
+  .btn {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-lg border border-white/[0.08]
+      bg-ink-800 px-3 py-1.5 text-[12.5px] font-medium text-slate-200 transition-colors
+      hover:border-white/[0.16] hover:bg-ink-750 disabled:cursor-not-allowed disabled:opacity-40;
+  }
+  .btn-primary {
+    @apply border-accent/30 bg-accent/15 text-accent hover:border-accent/50 hover:bg-accent/20;
+  }
+  .btn-danger {
+    @apply border-danger/25 bg-danger/10 text-danger hover:border-danger/45 hover:bg-danger/15;
+  }
+  .btn-ghost {
+    @apply border-transparent bg-transparent hover:border-white/[0.08] hover:bg-white/[0.03];
+  }
+  .row {
+    @apply flex items-center gap-3 border-b border-white/[0.05] px-4 py-2.5 last:border-0;
+  }
+  .link {
+    @apply text-accent/90 underline-offset-2 hover:text-accent hover:underline;
+  }
+  .kbd {
+    @apply rounded border border-white/10 bg-ink-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400;
+  }
+}

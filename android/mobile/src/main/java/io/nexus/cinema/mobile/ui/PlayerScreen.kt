@@ -23,6 +23,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -37,14 +38,15 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewmodel.compose.viewModel
-import androidx.media3.common.MediaItem as PlayerMediaItem
-import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.ui.PlayerView
 import io.nexus.cinema.core.CommandRequest
 import io.nexus.cinema.core.Format
@@ -70,27 +72,38 @@ class PlayerViewModel(
     private var sessionId: String? = null
     private val scope = kotlinx.coroutines.MainScope()
     private var lastSentPosition = -1.0
+    val error = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+    val playing = kotlinx.coroutines.flow.MutableStateFlow(false)
 
     init {
+        player.addListener(object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                playing.value = isPlaying
+            }
+
+            override fun onPlayerError(exception: PlaybackException) {
+                error.value = describePlaybackError(exception)
+            }
+        })
         val dataSourceFactory = DefaultHttpDataSource.Factory()
             .setDefaultRequestProperties(runtime.api.authHeaders)
             .setAllowCrossProtocolRedirects(true)
         val subtitles = item.subtitles.filter { !it.embedded }.map { track ->
-            PlayerMediaItem.SubtitleConfiguration.Builder(
+            androidx.media3.common.MediaItem.SubtitleConfiguration.Builder(
                 android.net.Uri.parse(track.absoluteUrl(runtime.baseUrl))
             )
                 .setMimeType(
                     when (track.codec) {
-                        "webvtt" -> MimeTypes.TEXT_VTT
-                        "ass", "ssa" -> MimeTypes.TEXT_SSA
-                        else -> MimeTypes.APPLICATION_SUBRIP
+                        "webvtt" -> androidx.media3.common.MimeTypes.TEXT_VTT
+                        "ass", "ssa" -> androidx.media3.common.MimeTypes.TEXT_SSA
+                        else -> androidx.media3.common.MimeTypes.APPLICATION_SUBRIP
                     }
                 )
                 .setLanguage(track.language ?: "und")
                 .setSelectionFlags(0)
                 .build()
         }
-        val mediaItem = PlayerMediaItem.Builder()
+        val mediaItem = androidx.media3.common.MediaItem.Builder()
             .setUri(item.absoluteStream(runtime.baseUrl))
             .setSubtitleConfigurations(subtitles)
             .build()
@@ -171,7 +184,19 @@ class PlayerViewModel(
         val position = player.currentPosition / 1000.0
         if (kotlin.math.abs(position - lastSentPosition) < 5) return
         lastSentPosition = position
-        send("SEEK", position = position)
+        send("PROGRESS", position = position)
+    }
+
+    private fun describePlaybackError(exception: PlaybackException): String {
+        val cause = exception.cause
+        val detail = when (cause) {
+            is HttpDataSource.InvalidResponseCodeException ->
+                "the server answered HTTP ${cause.responseCode}"
+            is HttpDataSource.HttpDataSourceException ->
+                cause.message ?: "network connection failed"
+            else -> cause?.message ?: exception.errorCodeName
+        }
+        return "Playback error — ${exception.errorCodeName}: ${detail.take(180)}"
     }
 
     private fun send(command: String, position: Double? = null, volume: Int? = null,
@@ -219,9 +244,11 @@ fun PlayerScreen(
                 PlayerViewModel(runtime, item, context.applicationContext) as T
         },
     )
+    val apiError by viewModel.error.collectAsState()
+    val isPlaying by viewModel.playing.collectAsState()
     var showSubtitles by remember { mutableStateOf(false) }
     var showAudio by remember { mutableStateOf(false) }
-    var volume by remember { mutableStateOf(100f) }
+    var volume by remember { mutableStateOf(1f) }
     var showControls by remember { mutableStateOf(false) }
 
     DisposableEffect(Unit) {
@@ -252,12 +279,21 @@ fun PlayerScreen(
         )
 
         Text(
-            item.displayTitle,
+            item.displayTitle + if (isPlaying) "  ▶" else "  ‖",
             color = NexusText,
             fontSize = 16.sp,
             fontWeight = FontWeight.SemiBold,
             modifier = Modifier.padding(16.dp),
         )
+        if (apiError != null) {
+            Text(
+                apiError ?: "",
+                color = androidx.compose.material3.MaterialTheme.colorScheme.error,
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+                modifier = Modifier.padding(horizontal = 16.dp),
+            )
+        }
 
         Row(
             modifier = Modifier.padding(horizontal = 16.dp),
@@ -277,10 +313,10 @@ fun PlayerScreen(
             modifier = Modifier.padding(horizontal = 16.dp),
         )
         Slider(
-            value = volume,
+            value = volume.coerceIn(0f, 1f),
             onValueChange = {
-                volume = it
-                viewModel.setVolume((it * 100).toInt())
+                volume = it.coerceIn(0f, 1f)
+                viewModel.setVolume((volume * 100).toInt())
             },
             modifier = Modifier.padding(horizontal = 16.dp),
         )

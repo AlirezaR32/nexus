@@ -10,6 +10,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import io.nexus.cinema.core.MediaItem
 import io.nexus.cinema.core.PrefsTokenStore
+import io.nexus.cinema.core.WsEvent
 import io.nexus.cinema.tv.ui.TvAuthScreen
 import io.nexus.cinema.tv.ui.TvDetailScreen
 import io.nexus.cinema.tv.ui.TvLibraryScreen
@@ -24,7 +25,8 @@ sealed class TvScreen {
     data class Pairing(val deviceId: String, val code: String?) : TvScreen()
     data object Library : TvScreen()
     data class Detail(val item: MediaItem) : TvScreen()
-    data class Player(val item: MediaItem) : TvScreen()
+    data class Player(val item: MediaItem, val startAt: Double = 0.0) : TvScreen()
+    data class PlayerUrl(val url: String) : TvScreen()
 }
 
 @Composable
@@ -57,6 +59,38 @@ fun TvRoot(store: PrefsTokenStore, onChange: () -> Unit) {
         }
     }
 
+    // Global playback watcher: when another device (phone or web) starts or
+    // pauses a session ON THIS TV, open the player and follow it. Without this
+    // the TV only listened while a player was already open for that exact item,
+    // so "Play on TV" from the phone appeared to do nothing.
+    LaunchedEffect(runtime, token) {
+        if (token.isBlank()) return@LaunchedEffect
+        runtime.ws.events.collect { event ->
+            if (event !is WsEvent.Playback) return@collect
+            val origin = event.originDeviceId ?: return@collect
+            val session = event.session
+            if (origin == store.deviceId) return@collect
+            if (session.deviceId != store.deviceId) return@collect
+            when (session.status) {
+                "playing", "paused" -> {
+                    val current = screen
+                    if (current is TvScreen.Library || current is TvScreen.Detail) {
+                        runCatching { runtime.api.media(session.mediaId) }
+                            .onSuccess { media ->
+                                screen = TvScreen.Player(media, session.positionSeconds)
+                            }
+                    }
+                }
+                "stopped", "ended" -> {
+                    val current = screen
+                    if (current is TvScreen.Player && current.item.id == session.mediaId) {
+                        screen = TvScreen.Detail(current.item)
+                    }
+                }
+            }
+        }
+    }
+
     fun logout() {
         scope.launch {
             runCatching { runtime.api.logout() }
@@ -70,6 +104,7 @@ fun TvRoot(store: PrefsTokenStore, onChange: () -> Unit) {
         screen = when (val s = screen) {
             is TvScreen.Detail -> TvScreen.Library
             is TvScreen.Player -> TvScreen.Detail(s.item)
+            is TvScreen.PlayerUrl -> TvScreen.Library
             is TvScreen.Pairing -> TvScreen.Auth
             else -> TvScreen.Library
         }
@@ -108,6 +143,7 @@ fun TvRoot(store: PrefsTokenStore, onChange: () -> Unit) {
             runtime = runtime,
             onOpen = { screen = TvScreen.Detail(it) },
             onLogout = ::logout,
+            onPlayUrl = { url -> screen = TvScreen.PlayerUrl(url) },
         )
         is TvScreen.Detail -> TvDetailScreen(
             runtime = runtime,
@@ -118,7 +154,14 @@ fun TvRoot(store: PrefsTokenStore, onChange: () -> Unit) {
         is TvScreen.Player -> TvPlayerScreen(
             runtime = runtime,
             item = s.item,
+            startAt = s.startAt,
             onExit = { screen = TvScreen.Detail(s.item) },
+        )
+        is TvScreen.PlayerUrl -> TvPlayerScreen(
+            runtime = runtime,
+            item = MediaItem(id = -1, title = s.url.substringAfterLast('/')),
+            directUrl = s.url,
+            onExit = { screen = TvScreen.Library },
         )
     }
 }

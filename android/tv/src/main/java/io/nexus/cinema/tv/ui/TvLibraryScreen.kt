@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items as rowItems
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -44,6 +45,7 @@ fun TvLibraryScreen(
     runtime: TvRuntime,
     onOpen: (MediaItem) -> Unit,
     onLogout: () -> Unit,
+    onPlayUrl: (String) -> Unit = {},
 ) {
     var all by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var watching by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
@@ -51,6 +53,9 @@ fun TvLibraryScreen(
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
     var tick by remember { mutableIntStateOf(0) }
+    var showUrlDialog by remember { mutableStateOf(false) }
+    var linkUrl by remember { mutableStateOf("") }
+    var linkError by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(tick) {
         loading = true
@@ -89,7 +94,10 @@ fun TvLibraryScreen(
                     fontSize = 12.sp,
                 )
             }
-            TvButton(text = "Sign out", primary = false, onClick = onLogout)
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                TvButton(text = "Play link", primary = false, onClick = { showUrlDialog = true })
+                TvButton(text = "Sign out", primary = false, onClick = onLogout)
+            }
         }
 
         NexusField(
@@ -138,6 +146,52 @@ fun TvLibraryScreen(
                 }
             }
         }
+    }
+    if (showUrlDialog) {
+        AlertDialog(
+            onDismissRequest = { showUrlDialog = false },
+            confirmButton = {},
+            title = { Text("Play a video link", color = NexusText) },
+            text = {
+                Column {
+                    Text(
+                        "Paste a direct media URL (http/https). The TV streams it without saving it to the library.",
+                        color = NexusMuted,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    NexusField(
+                        value = linkUrl,
+                        onValueChange = { linkUrl = it; linkError = null },
+                        label = "https://…",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (linkError != null) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(linkError ?: "", color = androidx.compose.material3.MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        TvButton(
+                            text = "Play",
+                            primary = true,
+                            onClick = {
+                                val candidate = linkUrl.trim()
+                                if (candidate.startsWith("http://") || candidate.startsWith("https://")) {
+                                    showUrlDialog = false
+                                    linkUrl = ""
+                                    onPlayUrl(candidate)
+                                } else {
+                                    linkError = "The link must start with http:// or https://"
+                                }
+                            },
+                        )
+                        TvButton(text = "Cancel", primary = false, onClick = { showUrlDialog = false })
+                    }
+                }
+            },
+        )
     }
 }
 

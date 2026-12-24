@@ -63,7 +63,7 @@ fun TvRemoteScreen(
     var tvName by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
-    var volume by remember { mutableStateOf(100f) }
+    var volume by remember { mutableStateOf(1f) }
     var showSubtitles by remember { mutableStateOf(false) }
     var showAudio by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -73,7 +73,8 @@ fun TvRemoteScreen(
         val next = PlaybackReducer.reduce(state, session, null)
         if (next !== state) {
             state = next
-            volume = next?.volume?.toFloat() ?: 100f
+            // Slider expects 0..1; the session volume is 0..100.
+            volume = (next?.volume ?: 100) / 100f
         }
     }
 
@@ -219,8 +220,8 @@ fun TvRemoteScreen(
             Spacer(Modifier.height(14.dp))
             Text("Volume", color = NexusMuted, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 16.dp))
             Slider(
-                value = volume,
-                onValueChange = { volume = it },
+                value = volume.coerceIn(0f, 1f),
+                onValueChange = { volume = it.coerceIn(0f, 1f) },
                 onValueChangeFinished = { command("SET_VOLUME", vol = (volume * 100).toInt()) },
                 modifier = Modifier.padding(horizontal = 16.dp),
             )

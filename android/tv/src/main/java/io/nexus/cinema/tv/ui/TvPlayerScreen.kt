@@ -28,6 +28,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -40,7 +42,10 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem as PlayerMediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
@@ -63,11 +68,21 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
+/**
+ * TV player. Two modes:
+ *  - library playback: streams a library item from the server and keeps a
+ *    playback session in sync (commands + PROGRESS heartbeats + remote state);
+ *  - direct link playback (`directUrl != null`): plays an arbitrary http(s)
+ *    media URL locally, with no session and no server sync.
+ */
 class TvPlayerViewModel(
     private val runtime: TvRuntime,
     val item: MediaItem,
     appContext: android.content.Context,
+    val directUrl: String? = null,
+    val startAt: Double = 0.0,
 ) : ViewModel() {
+    private val sessionless = directUrl != null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     val trackSelector = DefaultTrackSelector(appContext)
     val player: ExoPlayer = ExoPlayer.Builder(appContext)
@@ -76,15 +91,66 @@ class TvPlayerViewModel(
     val error = MutableStateFlow<String?>(null)
     val stopped = MutableStateFlow(false)
     val state = MutableStateFlow<PlayerState?>(null)
+    val playing = MutableStateFlow(false)
 
     private var sessionId: String? = null
     private var lastRevision = -1L
     private var applyingRemote = false
+    private var retriedAuth = false
 
     init {
-        val factory = DefaultHttpDataSource.Factory()
-            .setDefaultRequestProperties(runtime.api.authHeaders)
-            .setAllowCrossProtocolRedirects(true)
+        player.addListener(object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                playing.value = isPlaying
+            }
+
+            override fun onPlayerError(exception: PlaybackException) {
+                error.value = describePlaybackError(exception)
+                if (!sessionless && !retriedAuth && isAuthFailure(exception)) {
+                    retriedAuth = true
+                    scope.launch {
+                        // A 401 mid-stream means the access token expired;
+                        // `me()` transparently refreshes the token pair.
+                        runCatching { runtime.api.me() }
+                            .onSuccess { retriedAuth = false; prepareSource() }
+                            .onFailure { error.value = "Session expired — please sign in again" }
+                    }
+                }
+            }
+        })
+        prepareSource()
+
+        if (!sessionless) {
+            scope.launch {
+                runCatching {
+                    runtime.api.createSession(
+                        mediaId = item.id,
+                        deviceId = runtime.store.deviceId.ifBlank { null },
+                        positionSeconds = if (startAt > 1) startAt else item.resumePositionSeconds,
+                    )
+                }.onSuccess { session ->
+                    sessionId = session.id
+                    lastRevision = session.revision
+                    state.value = PlaybackReducer.reduce(null, session, runtime.store.deviceId)
+                }.onFailure { error.value = it.message }
+            }
+            // Keep the server-side position fresh so the phone remote always
+            // shows where the TV actually is.
+            scope.launch {
+                while (true) {
+                    delay(5_000)
+                    if (player.isPlaying) {
+                        send("PROGRESS", position = player.currentPosition / 1000.0)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun buildMediaItem(): PlayerMediaItem {
+        if (sessionless) {
+            return PlayerMediaItem.Builder().setUri(directUrl!!).build()
+        }
         val subtitles = item.subtitles.filter { !it.embedded }.map { track ->
             PlayerMediaItem.SubtitleConfiguration.Builder(
                 android.net.Uri.parse(track.absoluteUrl(runtime.baseUrl))
@@ -100,34 +166,51 @@ class TvPlayerViewModel(
                 .setSelectionFlags(0)
                 .build()
         }
-        val mediaItem = PlayerMediaItem.Builder()
+        return PlayerMediaItem.Builder()
             .setUri(item.absoluteStream(runtime.baseUrl))
             .setSubtitleConfigurations(subtitles)
             .build()
+    }
+
+    private fun dataSourceFactory(): DefaultHttpDataSource.Factory =
+        DefaultHttpDataSource.Factory()
+            .setDefaultRequestProperties(runtime.api.authHeaders)
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(45_000)
+
+    private fun prepareSource() {
         player.setMediaSource(
-            ProgressiveMediaSource.Factory(factory).createMediaSource(mediaItem)
+            ProgressiveMediaSource.Factory(dataSourceFactory())
+                .createMediaSource(buildMediaItem())
         )
         player.prepare()
-        if (item.resumePositionSeconds > 1) {
-            player.seekTo((item.resumePositionSeconds * 1000).toLong())
-        }
+        val start = if (sessionless) startAt
+        else if (startAt > 1) startAt else item.resumePositionSeconds
+        if (start > 1) player.seekTo((start * 1000).toLong())
         player.playWhenReady = true
+    }
 
-        scope.launch {
-            runCatching {
-                runtime.api.createSession(
-                    mediaId = item.id,
-                    deviceId = runtime.store.deviceId.ifBlank { null },
-                    positionSeconds = item.resumePositionSeconds,
-                )
-            }.onSuccess { session ->
-                sessionId = session.id
-                lastRevision = session.revision
-            }.onFailure { error.value = it.message }
+    private fun isAuthFailure(exception: PlaybackException): Boolean {
+        val cause = exception.cause
+        return cause is HttpDataSource.InvalidResponseCodeException && cause.responseCode == 401
+    }
+
+    private fun describePlaybackError(exception: PlaybackException): String {
+        val cause = exception.cause
+        val detail = when (cause) {
+            is HttpDataSource.InvalidResponseCodeException ->
+                "the server answered HTTP ${cause.responseCode}"
+            is HttpDataSource.HttpDataSourceException ->
+                cause.message ?: "network connection failed"
+            else -> cause?.message ?: exception.errorCodeName
         }
+        return "Playback error — ${exception.errorCodeName}: ${detail.take(180)}"
     }
 
     fun applyServerState(incoming: PlayerState) {
+        if (sessionless) return
+        if (sessionId != null && incoming.sessionId != sessionId) return
         if (incoming.revision <= lastRevision) return
         lastRevision = incoming.revision
         state.value = incoming
@@ -222,7 +305,26 @@ class TvPlayerViewModel(
                         audioIndex = audioIndex,
                     )
                 )
-            }.onFailure { error.value = it.message }
+            }.onFailure { cause ->
+                // A 401 here means the token expired between commands; refresh
+                // once and retry the same command.
+                if (cause is io.nexus.cinema.core.CinemaApiException && cause.code == 401) {
+                    runCatching { runtime.api.me() }.onSuccess {
+                        runCatching {
+                            runtime.api.command(
+                                id,
+                                CommandRequest(
+                                    command = command,
+                                    positionSeconds = position,
+                                    volume = volume,
+                                    subtitleIndex = subtitleIndex,
+                                    audioIndex = audioIndex,
+                                )
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -242,23 +344,29 @@ fun TvPlayerScreen(
     runtime: TvRuntime,
     item: MediaItem,
     onExit: () -> Unit,
+    directUrl: String? = null,
+    startAt: Double = 0.0,
 ) {
     val context = LocalContext.current
     val viewModel: TvPlayerViewModel = viewModel(
-        key = "tv-player-${item.id}",
+        key = if (directUrl != null) "tv-player-url-$directUrl" else "tv-player-${item.id}",
         factory = object : androidx.lifecycle.ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T =
-                TvPlayerViewModel(runtime, item, context.applicationContext) as T
+                TvPlayerViewModel(runtime, item, context.applicationContext, directUrl, startAt) as T
         },
     )
     var showSubtitles by remember { mutableStateOf(false) }
     var showAudio by remember { mutableStateOf(false) }
-    var volume by remember { mutableStateOf(100f) }
     var errorText by remember { mutableStateOf<String?>(null) }
+    val focusRequester = remember { FocusRequester() }
 
-    LaunchedEffect(item.id) {
+    LaunchedEffect(item.id, directUrl) {
+        focusRequester.requestFocus()
+    }
+    LaunchedEffect(item.id, directUrl) {
         runtime.startRealtime()
+        if (directUrl != null) return@LaunchedEffect
         runtime.ws.events.collect { event ->
             when (event) {
                 is WsEvent.Playback -> {
@@ -274,6 +382,7 @@ fun TvPlayerScreen(
     LaunchedEffect(stopped) { if (stopped) onExit() }
     val apiError by viewModel.error.collectAsState()
     LaunchedEffect(apiError) { errorText = apiError }
+    val isPlaying by viewModel.playing.collectAsState()
 
     DisposableEffect(Unit) {
         onDispose { }
@@ -309,27 +418,36 @@ fun TvPlayerScreen(
                 .padding(horizontal = 48.dp, vertical = 22.dp),
         ) {
             Text(
-                item.displayTitle,
+                if (directUrl != null) directUrl.substringAfterLast('/') else item.displayTitle,
                 color = NexusText,
                 fontSize = 18.sp,
                 fontWeight = FontWeight.SemiBold,
             )
             Spacer(Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                TvButton("⏮ 10s") { viewModel.seekBy(-10.0) }
-                TvButton(if (viewModel.player.isPlaying) "Pause" else "Play") {
-                    viewModel.togglePlayPause()
+                Box(Modifier.focusRequester(focusRequester)) {
+                    TvButton(if (isPlaying) "Pause" else "Play") {
+                        viewModel.togglePlayPause()
+                    }
                 }
                 TvButton("Stop") { viewModel.stop() }
+                TvButton("⏮ 10s") { viewModel.seekBy(-10.0) }
                 TvButton("10s ⏭") { viewModel.seekBy(10.0) }
-                TvButton("Subtitles") { showSubtitles = true }
-                TvButton("Audio") { showAudio = true }
-                TvButton("− Vol") { volume = (volume - 10).coerceAtLeast(0f); viewModel.setVolume(volume.toInt()) }
-                TvButton("+ Vol") { volume = (volume + 10).coerceAtMost(100f); viewModel.setVolume(volume.toInt()) }
+                if (directUrl == null) {
+                    TvButton("Subtitles") { showSubtitles = true }
+                    TvButton("Audio") { showAudio = true }
+                }
+                TvButton("− Vol") { viewModel.setVolume(((viewModel.player.volume * 100).toInt() - 10).coerceAtLeast(0)) }
+                TvButton("+ Vol") { viewModel.setVolume(((viewModel.player.volume * 100).toInt() + 10).coerceAtMost(100)) }
             }
             if (errorText != null) {
-                Spacer(Modifier.height(8.dp))
-                Text(errorText ?: "", color = Color(0xFFFF8A8A), fontSize = 12.sp)
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    errorText ?: "",
+                    color = Color(0xFFFF8A8A),
+                    fontSize = 13.sp,
+                    modifier = Modifier.width(920.dp),
+                )
             }
         }
     }

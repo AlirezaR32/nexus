@@ -370,8 +370,9 @@ private fun HeroBanner(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (item.year != null) Text("${item.year}", color = NexusMuted, fontSize = 12.sp)
                 if (item.rating != null) Text("★ ${Format.rating(item.rating)}", color = NexusGold, fontSize = 12.sp)
-                if (item.durationSeconds != null && item.durationSeconds > 0) {
-                    Text(Format.duration(item.durationSeconds), color = NexusMuted, fontSize = 12.sp)
+                val itemDuration = item.durationSeconds ?: 0.0
+                if (itemDuration > 0.0) {
+                    Text(Format.duration(itemDuration), color = NexusMuted, fontSize = 12.sp)
                 }
                 if (item.genres.isNotEmpty()) {
                     Text(item.genres.take(2).joinToString(" · ") { g -> g.replaceFirstChar { it.uppercase() } },

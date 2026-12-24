@@ -438,8 +438,9 @@ fun DetailScreen(
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            if (ep.durationSeconds != null && ep.durationSeconds > 0) {
-                                Text(Format.duration(ep.durationSeconds), color = NexusDim, fontSize = 10.sp)
+                            val epDuration = ep.durationSeconds ?: 0.0
+                            if (epDuration > 0.0) {
+                                Text(Format.duration(epDuration), color = NexusDim, fontSize = 10.sp)
                             }
                         }
                         if (ep.progressPercent > 0.5) {

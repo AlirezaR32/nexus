@@ -344,8 +344,8 @@ fun SectionTitle(
 fun NexusPill(
     text: String,
     selected: Boolean,
-    onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    onClick: () -> Unit,
 ) {
     Box(
         modifier = modifier

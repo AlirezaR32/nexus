@@ -78,10 +78,11 @@ fun TvRoot(store: PrefsTokenStore, onChange: () -> Unit) {
             if (!fromOther) return@collect
             val alreadyHere = (screen as? TvScreen.Player)?.hint?.id == session.id && session.revision <= ((screen as? TvScreen.Player)?.hint?.revision ?: 0L)
             if (alreadyHere) return@collect
-            if (session.online != null && session.online.url.isNotBlank()) {
+            val onlineStream = session.online
+            if (onlineStream != null && onlineStream.url.isNotBlank()) {
                 screen = TvScreen.Player(
                     item = null,
-                    online = TvOnlinePlay(session.online.url, session.online.kind, session.online.title),
+                    online = TvOnlinePlay(onlineStream.url, onlineStream.kind, onlineStream.title),
                     hint = session,
                 )
             } else if (session.mediaId > 0) {

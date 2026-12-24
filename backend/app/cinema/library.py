@@ -357,17 +357,17 @@ def probe(path: str) -> dict:
                  "subtitles": [], "audio_tracks": []}
     ff = _ffprobe_bin()
     if not ff:
-        return out
+        return _append_sidecars(path, out)
     try:
         proc = subprocess.run(
             [ff, "-v", "error", "-print_format", "json",
              "-show_format", "-show_streams", path],
             capture_output=True, timeout=20, check=False)
         if proc.returncode != 0:
-            return out
+            return _append_sidecars(path, out)
         data = json.loads(proc.stdout.decode("utf-8", "replace") or "{}")
     except (OSError, subprocess.SubprocessError, ValueError):
-        return out
+        return _append_sidecars(path, out)
     fmt = data.get("format") or {}
     try:
         out["duration_s"] = round(float(fmt.get("duration")), 3)
@@ -406,6 +406,12 @@ def probe(path: str) -> dict:
                 "embedded": True,
             })
             sub_i += 1
+    return _append_sidecars(path, out)
+
+
+def _append_sidecars(path: str, out: dict) -> dict:
+    """Sidecar subtitle files live next to the video and do not need ffprobe."""
+    sub_i = sum(1 for s in out.get("subtitles") or [] if s.get("embedded"))
     for sidecar in _sidecar_subtitles(path):
         sidecar["index"] = sub_i
         out["subtitles"].append(sidecar)

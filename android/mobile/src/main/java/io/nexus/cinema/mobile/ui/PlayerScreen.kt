@@ -574,14 +574,15 @@ fun PlayerScreen(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    val shownMs = shown.toLong()
                     Text(
-                        Format.position(shown / 1000.0),
+                        Format.position(shownMs / 1000.0),
                         color = Color.White,
                         fontSize = 11.sp,
                     )
                     Spacer(Modifier.weight(1f))
                     Text(
-                        "-" + Format.position(((total - shown).coerceAtLeast(0L)) / 1000.0),
+                        "-" + Format.position((total - shownMs).coerceAtLeast(0L) / 1000.0),
                         color = Color(0xCCFFFFFF),
                         fontSize = 11.sp,
                     )
@@ -649,12 +650,10 @@ fun PlayerScreen(
                 options = buildList {
                     add("Off" to { viewModel.selectSubtitle(-1) })
                     tracks.forEachIndexed { index, track ->
-                        add(
-                            (if (track.external) "Online · " else if (track.embedded) "Embedded · " else "")
-                                + "${track.language ?: "und"} · ${track.codec ?: "sub"}"
-                                + (track.title?.let { " · $it" } ?: "")
-                                to { viewModel.selectSubtitle(index) }
-                        )
+                        val label = (if (track.external) "Online · " else if (track.embedded) "Embedded · " else "") +
+                            "${track.language ?: "und"} · ${track.codec ?: "sub"}" +
+                            (track.title?.let { " · $it" } ?: "")
+                        add(label to { viewModel.selectSubtitle(index) })
                     }
                 },
                 emptyText = "No subtitles in this file. Open the title page and use Find online.",
@@ -666,10 +665,10 @@ fun PlayerScreen(
             OptionDialog(
                 title = "Audio track",
                 options = tracks.mapIndexed { index, track ->
-                    "#${index + 1} ${track.language ?: "und"} · ${track.codec ?: "audio"}" +
+                    val label = "#${index + 1} ${track.language ?: "und"} · ${track.codec ?: "audio"}" +
                         (track.channels?.let { " · ${it}ch" } ?: "") +
                         (track.title?.takeIf { it.isNotBlank() }?.let { " · $it" } ?: "")
-                        to { viewModel.selectAudio(index) }
+                    label to { viewModel.selectAudio(index) }
                 },
                 emptyText = "No audio track list is available.",
                 onDismiss = { dialog = null },

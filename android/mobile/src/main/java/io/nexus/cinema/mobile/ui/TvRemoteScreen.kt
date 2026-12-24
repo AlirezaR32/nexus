@@ -279,7 +279,7 @@ fun TvRemoteScreen(
                     Text(
                         when {
                             s.onlineUrl.isNotBlank() -> s.onlineTitle.ifBlank { "Online stream" }
-                            s.media != null -> s.media.displayTitle
+                            s.media != null -> s.media?.displayTitle ?: "Now playing"
                             media != null -> media!!.displayTitle
                             else -> "Now playing"
                         },
@@ -406,12 +406,13 @@ fun TvRemoteScreen(
         ) {
             RemoteAction("Subtitles", modifier = Modifier.weight(1f)) { showSubtitles = true }
             RemoteAction("Audio", modifier = Modifier.weight(1f)) { showAudio = true }
-            if (s.nextMediaId != null) {
+            val nextId = s.nextMediaId
+            if (nextId != null) {
                 RemoteAction("Next ▸", modifier = Modifier.weight(1f)) {
                     scope.launch {
                         try {
                             val next = runtime.api.createSession(
-                                mediaId = s.nextMediaId,
+                                mediaId = nextId,
                                 deviceId = deviceId,
                                 positionSeconds = 0.0,
                             )

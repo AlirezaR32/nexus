@@ -65,10 +65,11 @@ def stats():
         "last_scan": library.last_scan_summary(),
         "online": {"base": config.FILM2MEDIA_BASE,
                    "mirrors": config.FILM2MEDIA_MIRRORS,
-                   "download_dir": config.CINEMA_DOWNLOAD_DIR},
+                   "download_dir": config.CINEMA_DOWNLOAD_DIR,
+                   "vpn_proxy": config.DOWNLOAD_PROXY_URL,
+                   "vpn_available": bool(config.DOWNLOAD_PROXY_URL)},
         "registration": config.CINEMA_ALLOW_REGISTRATION,
         "tmdb": bool(config.TMDB_API_KEY),
-        "jellyfin": bool(config.JELLYFIN_API_KEY),
         "ffmpeg": bool(library._ffprobe_bin()),
         "limits": {"scan_limit": config.CINEMA_SCAN_LIMIT,
                    "scan_depth": config.CINEMA_SCAN_DEPTH,
@@ -215,6 +216,7 @@ def online_post(url: str = Query("", min_length=8, max_length=2048)):
 class DownloadIn(BaseModel):
     urls: list[str] = Field(min_length=1, max_length=20)
     dir: str | None = Field(default=None, max_length=4096)
+    via_vpn: bool = False
 
 
 @write.post("/online/download")
@@ -224,10 +226,11 @@ def online_download(body: DownloadIn, request: Request):
         if not u.startswith(("http://", "https://")):
             raise HTTPException(400, "Only http(s) links can be scheduled")
     target = dl._safe_dir(body.dir or config.CINEMA_DOWNLOAD_DIR)
-    gids = [dl._rpc("aria2.addUri", [[u], {"dir": target}]) for u in body.urls]
+    opts = dl._add_opts(target, body.via_vpn)
+    gids = [dl._rpc("aria2.addUri", [[u], opts]) for u in body.urls]
     audit_action(request, "cinema.download", target=target[:256],
-                 detail=f"{len(gids)} Film2Media link(s)")
-    return {"ok": True, "gids": gids, "dir": target}
+                 detail=f"{len(gids)} Film2Media link(s) via_vpn={body.via_vpn}")
+    return {"ok": True, "gids": gids, "dir": target, "via_vpn": body.via_vpn}
 
 
 # ---------------------------------------------------------------------------

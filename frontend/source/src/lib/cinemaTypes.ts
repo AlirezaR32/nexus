@@ -120,10 +120,11 @@ export type CinemaStats = {
     base: string;
     mirrors: string[];
     download_dir: string;
+    vpn_proxy?: string;
+    vpn_available?: boolean;
   };
   registration: boolean;
   tmdb: boolean;
-  jellyfin: boolean;
   ffmpeg: boolean;
   limits: { scan_limit: number; scan_depth: number; max_sessions: number };
 };

@@ -15,7 +15,6 @@ import MovieCard from "../components/cinema/MovieCard";
 import MovieDetail from "../components/cinema/MovieDetail";
 import OnlinePanel from "../components/cinema/OnlinePanel";
 import DevicesPanel from "../components/cinema/DevicesPanel";
-import JellyfinPanel from "../components/cinema/JellyfinPanel";
 import { api, qs } from "../lib/api";
 import { bytes } from "../lib/format";
 import {
@@ -27,7 +26,7 @@ import {
   type ScanStatus,
 } from "../lib/cinemaTypes";
 
-type Tab = "library" | "online" | "jellyfin" | "devices";
+type Tab = "library" | "online" | "devices";
 type Sort = "title" | "added" | "year" | "rating" | "size";
 
 const PAGE = 48;
@@ -266,7 +265,6 @@ export default function Cinema({ role }: { role?: string } = {}) {
           <div className="label">Sources</div>
           <div className="mt-1 flex flex-wrap gap-1.5">
             <Badge tone="ok" dot>local</Badge>
-            <Badge tone={stats?.jellyfin ? "ok" : "muted"}>Jellyfin</Badge>
             <Badge tone={stats?.tmdb ? "ok" : "muted"}>TMDB</Badge>
             <Badge tone={stats?.online?.base ? "info" : "muted"}>Film2Media</Badge>
           </div>
@@ -285,7 +283,6 @@ export default function Cinema({ role }: { role?: string } = {}) {
         tabs={[
           { id: "library", label: "Library", count: total || undefined },
           { id: "online", label: "Online" },
-          { id: "jellyfin", label: "Jellyfin" },
           { id: "devices", label: "Devices", count: stats?.accounts.pending || undefined },
         ]}
       />
@@ -421,10 +418,12 @@ export default function Cinema({ role }: { role?: string } = {}) {
       )}
 
       {tab === "online" && (
-        <OnlinePanel downloadDir={stats?.online.download_dir || "the configured download folder"} />
+        <OnlinePanel
+          downloadDir={stats?.online.download_dir || "the configured download folder"}
+          vpnAvailable={!!stats?.online.vpn_available}
+          vpnProxy={stats?.online.vpn_proxy || ""}
+        />
       )}
-
-      {tab === "jellyfin" && <JellyfinPanel />}
 
       {tab === "devices" && <DevicesPanel canManage={canManage} />}
 

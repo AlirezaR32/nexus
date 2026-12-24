@@ -47,9 +47,10 @@ the first start; existing NEXUS data is not modified.
 | `NEXUS_CINEMA_REFRESH_TTL_S` | `2592000` | Refresh token lifetime |
 | `NEXUS_CINEMA_MAX_SESSIONS` | `4` | Active sessions per account |
 | `NEXUS_CINEMA_PAIRING_TTL_S` | `600` | TV pairing code lifetime |
-| `NEXUS_FILM2MEDIA_BASE` | `https://www.myf2ms.top` | Online catalog |
+| `NEXUS_FILM2MEDIA_BASE` | `https://www.f2mkadr.top` | Online catalog |
 | `NEXUS_FILM2MEDIA_MIRRORS` | see `config.py` | Fallback hosts |
 | `NEXUS_TMDB_API_KEY` | empty | Optional metadata/artwork enrichment |
+| `NEXUS_DOWNLOAD_PROXY_URL` | `http://127.0.0.1:10809` | Local xray HTTP proxy for per-download "via VPN" |
 | `NEXUS_FFPROBE` | `/usr/bin/ffprobe` | ffprobe path |
 
 Do not put the TMDB key or any password in source control. Use

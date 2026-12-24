@@ -150,3 +150,31 @@ def test_admin_download_rejects_non_http(client):
     r = client.post("/api/cinema/v1/admin/online/download",
                     json={"urls": ["ftp://example.com/file.mkv"]})
     assert r.status_code == 400
+
+
+def test_admin_download_vpn_choice_is_per_request(client, monkeypatch):
+    from app import config
+    from app.routers import downloads as dl
+    calls = []
+
+    def fake_rpc(method, params=None, timeout=12):
+        calls.append((method, params))
+        return "gid-test"
+
+    monkeypatch.setattr(dl, "_rpc", fake_rpc)
+    monkeypatch.setattr(dl, "_safe_dir", lambda p: p)
+    monkeypatch.setattr(config, "DOWNLOAD_PROXY_URL", "http://127.0.0.1:10809")
+    assert client.post("/api/auth/login", json={
+        "username": "admin", "password": "test-admin-password"}).status_code == 200
+
+    r = client.post("/api/cinema/v1/admin/online/download",
+                    json={"urls": ["https://cdn.example.com/a.mkv"],
+                          "via_vpn": True})
+    assert r.status_code == 200, r.text
+    assert calls[-1][1][1]["all-proxy"] == "http://127.0.0.1:10809"
+
+    r = client.post("/api/cinema/v1/admin/online/download",
+                    json={"urls": ["https://cdn.example.com/b.mkv"],
+                          "via_vpn": False})
+    assert r.status_code == 200, r.text
+    assert "all-proxy" not in calls[-1][1][1]

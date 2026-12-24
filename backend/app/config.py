@@ -2,7 +2,7 @@
 import os
 from pathlib import Path
 
-APP_VERSION = "1.0.5"
+APP_VERSION = "1.1.0"
 
 def _env(name: str, default: str) -> str:
     return os.environ.get(name, default).strip()
@@ -97,6 +97,10 @@ for _d in (DATA_DIR, TRASH_DIR, BACKUP_DIR, WORKSPACE):
 ARIA2_RPC = _env("NEXUS_ARIA2_RPC", "http://127.0.0.1:6800/jsonrpc")
 ARIA2_SECRET = _env("NEXUS_ARIA2_SECRET", "")
 ARIA2_DIR = _env("NEXUS_ARIA2_DIR", "/srv/downloads")
+# Optional local proxy used when a download is pinned to VPN. aria2 talks HTTP
+# proxy; the system xray service exposes one on loopback (see /usr/local/etc/xray).
+# Leave empty to hide the VPN option.
+DOWNLOAD_PROXY_URL = _env("NEXUS_DOWNLOAD_PROXY_URL", "http://127.0.0.1:10809")
 
 # xray binary used by the VPN page for real per-node connection tests. Each test
 # starts a short-lived loopback client; the system xray service is not touched.
@@ -136,10 +140,10 @@ CINEMA_COMPLETED_PERCENT = min(100.0, max(50.0, float(_env("NEXUS_CINEMA_COMPLET
 
 # Film2Media online catalog (search + post pages). The site is only used from
 # the admin panel; download links are handed to aria2, never fetched by NEXUS.
-FILM2MEDIA_BASE = _env("NEXUS_FILM2MEDIA_BASE", "https://www.myf2ms.top").rstrip("/")
+FILM2MEDIA_BASE = _env("NEXUS_FILM2MEDIA_BASE", "https://www.f2mkadr.top").rstrip("/")
 FILM2MEDIA_MIRRORS = [m.rstrip("/") for m in _env(
     "NEXUS_FILM2MEDIA_MIRRORS",
-    "https://www.myf2ms.top,https://myf2ms.top,https://film2media.top",
+    "https://www.f2mkadr.top,https://www.myf2ms.top,https://myf2ms.top",
 ).split(",") if m.strip()]
 FILM2MEDIA_TIMEOUT_S = max(3, min(60, int(_env("NEXUS_FILM2MEDIA_TIMEOUT_S", "20"))))
 FILM2MEDIA_USER_AGENT = _env(

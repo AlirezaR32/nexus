@@ -4,9 +4,18 @@ import { Badge, Button, Card, Empty, ErrorNote, Modal, Spinner, useToast } from 
 import { api, qs } from "../../lib/api";
 import type { OnlineItem, OnlinePost } from "../../lib/cinemaTypes";
 
-export default function OnlinePanel({ downloadDir }: { downloadDir: string }) {
+export default function OnlinePanel({
+  downloadDir,
+  vpnAvailable = false,
+  vpnProxy = "",
+}: {
+  downloadDir: string;
+  vpnAvailable?: boolean;
+  vpnProxy?: string;
+}) {
   const toast = useToast();
   const [query, setQuery] = useState("");
+  const [viaVpn, setViaVpn] = useState(false);
   const [items, setItems] = useState<OnlineItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -58,8 +67,14 @@ export default function OnlinePanel({ downloadDir }: { downloadDir: string }) {
   const download = async (urls: string[]) => {
     setDownloading(urls[0]);
     try {
-      const r: any = await api.post("/api/cinema/v1/admin/online/download", { urls });
-      toast.push(`Scheduled ${r.gids?.length ?? urls.length} download(s)`, "ok");
+      const r: any = await api.post("/api/cinema/v1/admin/online/download", {
+        urls,
+        via_vpn: viaVpn && vpnAvailable,
+      });
+      toast.push(
+        `Scheduled ${r.gids?.length ?? urls.length} download(s)${r.via_vpn ? " via VPN" : " directly"}`,
+        "ok"
+      );
     } catch (e: any) {
       toast.push(e.message, "danger");
     } finally {
@@ -151,6 +166,18 @@ export default function OnlinePanel({ downloadDir }: { downloadDir: string }) {
                 <p className="mt-2 text-2xs leading-relaxed text-slate-400">
                   Links are direct media files from the catalog. Choose a quality; aria2 downloads it to {downloadDir}.
                 </p>
+                <label className="mt-2 flex items-center gap-2 text-[11.5px] text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={viaVpn && vpnAvailable}
+                    disabled={!vpnAvailable}
+                    onChange={(e) => setViaVpn(e.target.checked)}
+                  />
+                  Download through VPN
+                  <span className="text-2xs text-slate-600">
+                    {vpnAvailable ? vpnProxy : "VPN proxy not configured"}
+                  </span>
+                </label>
               </div>
             </div>
 
@@ -175,7 +202,8 @@ export default function OnlinePanel({ downloadDir }: { downloadDir: string }) {
                         disabled={downloading === link.url}
                         onClick={() => download([link.url])}
                       >
-                        {downloading === link.url ? <Spinner /> : <Icon name="download" size={11} />} Download
+                        {downloading === link.url ? <Spinner /> : <Icon name="download" size={11} />}
+                        {viaVpn && vpnAvailable ? "VPN" : "Download"}
                       </Button>
                     </div>
                   ))}

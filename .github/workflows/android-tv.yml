@@ -1,0 +1,56 @@
+name: Android TV build
+
+on:
+  push:
+    branches: [main, "feature/**"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-34 build-tools;34.0.0"
+          accept-android-sdk-licenses: true
+
+      - uses: gradle/actions/setup-gradle@v3
+
+      - name: Make wrapper executable
+        working-directory: android
+        run: chmod +x gradlew
+
+      - name: Unit tests
+        working-directory: android
+        run: ./gradlew :core:testDebugUnitTest --no-daemon --console=plain
+
+      - name: Build debug APK
+        working-directory: android
+        run: ./gradlew :tv:assembleDebug --no-daemon --console=plain
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexus-cinema-tv-debug
+          path: android/tv/build/outputs/apk/debug/tv-debug.apk
+          if-no-files-found: error
+
+      - name: Upload unit test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tv-unit-tests
+          path: android/core/build/reports/tests/testDebugUnitTest
+          if-no-files-found: ignore

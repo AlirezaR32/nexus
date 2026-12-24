@@ -58,6 +58,16 @@ def _safe_dir(path: str) -> str:
     return rp
 
 
+def _add_opts(target: str, via_vpn: bool = False) -> dict:
+    """aria2 per-download options. VPN pins this file to the local xray proxy."""
+    opts: dict = {"dir": target}
+    if via_vpn:
+        if not config.DOWNLOAD_PROXY_URL:
+            raise HTTPException(503, "VPN proxy is not configured (NEXUS_DOWNLOAD_PROXY_URL)")
+        opts["all-proxy"] = config.DOWNLOAD_PROXY_URL
+    return opts
+
+
 def _name(item: dict) -> str:
     files = item.get("files") or []
     if files:
@@ -124,6 +134,8 @@ def downloads_list():
             "rpc": config.ARIA2_RPC,
             "dir": config.ARIA2_DIR,
             "limit": int(opt.get("max-overall-download-limit") or 0),
+            "vpn_proxy": config.DOWNLOAD_PROXY_URL,
+            "vpn_available": bool(config.DOWNLOAD_PROXY_URL),
         },
         "stats": {
             "speed": int(stat.get("downloadSpeed") or 0),
@@ -139,6 +151,7 @@ def downloads_list():
 class AddIn(BaseModel):
     urls: str = Field(min_length=1, max_length=20000)
     dir: str | None = Field(default=None, max_length=4096)
+    via_vpn: bool = False
 
 
 def _uris(text: str) -> list[str]:
@@ -157,9 +170,10 @@ def downloads_add(body: AddIn, request: Request):
     security.require_same_origin(request)
     uris = _uris(body.urls)
     target = _safe_dir(body.dir or config.ARIA2_DIR)
-    gids = [_rpc("aria2.addUri", [[u], {"dir": target}]) for u in uris]
+    opts = _add_opts(target, body.via_vpn)
+    gids = [_rpc("aria2.addUri", [[u], opts]) for u in uris]
     audit_action(request, "downloads.add", target=target[:256],
-                 detail=f"{len(gids)} url(s)")
+                 detail=f"{len(gids)} url(s) via_vpn={body.via_vpn}")
     return {"ok": True, "gids": gids, "dir": target}
 
 

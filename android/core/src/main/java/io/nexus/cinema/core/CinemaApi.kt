@@ -1,0 +1,223 @@
+package io.nexus.cinema.core
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.serializer
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.util.concurrent.TimeUnit
+
+class CinemaApiException(val code: Int, message: String) : Exception(message)
+
+/**
+ * REST client for `/api/cinema/v1`. A 401 triggers exactly one refresh+retry;
+ * the refresh token rotates on the server, so the new pair is persisted.
+ */
+class CinemaApi(
+    val config: CinemaConfig,
+    private val store: TokenStore,
+    client: OkHttpClient = OkHttpClient(),
+) {
+    private val json = Json {
+        ignoreUnknownKeys = true
+        coerceInputValues = true
+        isLenient = true
+    }
+    private val http = client.newBuilder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    val authHeaders: Map<String, String>
+        get() = if (store.accessToken.isNotBlank()) {
+            mapOf("Authorization" to "Bearer ${store.accessToken}")
+        } else emptyMap()
+
+    suspend fun health(): HealthResponse = get(config.healthUrl, auth = false)
+
+    suspend fun register(request: RegisterRequest): AuthResponse {
+        val response: AuthResponse = post(config.authRegisterUrl, request, auth = false)
+        saveAuth(response)
+        return response
+    }
+
+    suspend fun login(request: LoginRequest): AuthResponse {
+        val response: AuthResponse = post(config.authLoginUrl, request, auth = false)
+        saveAuth(response)
+        return response
+    }
+
+    suspend fun me(): MeResponse = get(config.meUrl)
+
+    suspend fun logout() {
+        post<Unit>("${config.httpBase}/api/cinema/v1/auth/logout", Unit)
+        store.clearSession()
+    }
+
+    suspend fun devices(): DeviceListResponse = get(config.devicesUrl)
+
+    suspend fun createDevice(name: String, kind: String): DeviceStatusResponse =
+        post(config.devicesUrl, CreateDeviceRequest(name, kind))
+
+    suspend fun deviceStatus(deviceId: String): DeviceStatusResponse =
+        get("${config.devicesUrl}/$deviceId")
+
+    suspend fun pair(code: String): DeviceStatusResponse =
+        post("${config.devicesUrl}/pair", PairRequest(code))
+
+    suspend fun library(
+        query: String = "",
+        genre: String = "",
+        year: Int? = null,
+        sort: String = "title",
+        limit: Int = 60,
+        offset: Int = 0,
+    ): LibraryResponse = get(
+        config.libraryUrl + buildQuery(
+            "q" to query,
+            "genre" to genre,
+            "year" to year?.toString(),
+            "sort" to sort,
+            "limit" to limit.toString(),
+            "offset" to offset.toString(),
+        )
+    )
+
+    suspend fun media(mediaId: Int): MediaItem =
+        get("${config.httpBase}/api/cinema/v1/media/$mediaId")
+
+    suspend fun sessions(): SessionsResponse = get(config.sessionsUrl)
+
+    suspend fun createSession(
+        mediaId: Int,
+        deviceId: String? = null,
+        positionSeconds: Double = 0.0,
+    ): SessionState = post(
+        config.sessionsUrl,
+        CreateSessionRequest(mediaId, deviceId, positionSeconds),
+    )
+
+    suspend fun command(sessionId: String, request: CommandRequest): SessionState =
+        post("${config.sessionsUrl}/$sessionId/command", request)
+
+    suspend fun stopSession(sessionId: String): SessionState =
+        post("${config.sessionsUrl}/$sessionId/stop", Unit)
+
+    suspend fun history(): HistoryResponse = get(config.historyUrl)
+
+    // ------------------------------------------------------------------ core
+    private fun saveAuth(response: AuthResponse) {
+        store.accessToken = response.accessToken
+        store.refreshToken = response.refreshToken
+        response.device?.let { store.deviceId = it.id }
+        store.username = response.user.username
+    }
+
+    private suspend fun refresh() {
+        val refresh = store.refreshToken
+        if (refresh.isBlank()) {
+            store.clearSession()
+            throw CinemaApiException(401, "Session expired")
+        }
+        val request = Request.Builder()
+            .url(config.authRefreshUrl)
+            .post(json.encodeToString(RefreshRequest.serializer(), RefreshRequest(refresh))
+                .toRequestBody(JSON))
+            .build()
+        val response = withContext(Dispatchers.IO) { http.newCall(request).execute() }
+        val body = response.body?.string().orEmpty()
+        response.close()
+        if (!response.isSuccessful) {
+            store.clearSession()
+            throw CinemaApiException(response.code, errorMessage(body))
+        }
+        val decoded = json.decodeFromString(AuthResponse.serializer(), body)
+        saveAuth(decoded)
+    }
+
+    private suspend inline fun <reified T> get(url: String, auth: Boolean = true): T {
+        val request = Request.Builder().url(url).get().apply {
+            if (auth) authHeaders.forEach { (k, v) -> header(k, v) }
+        }.build()
+        return execute(request, auth)
+    }
+
+    private suspend inline fun <reified T> post(
+        url: String,
+        body: Any?,
+        auth: Boolean = true,
+    ): T {
+        val payload = when (body) {
+            null, Unit -> "{}"
+            is String -> body
+            else -> json.encodeToString(serializer(body::class.java), body)
+        }
+        val request = Request.Builder()
+            .url(url)
+            .post(payload.toRequestBody(JSON))
+            .apply { if (auth) authHeaders.forEach { (k, v) -> header(k, v) } }
+            .build()
+        return execute(request, auth)
+    }
+
+    private suspend inline fun <reified T> execute(
+        request: Request,
+        auth: Boolean,
+    ): T = withContext(Dispatchers.IO) {
+        var response = http.newCall(request).execute()
+        if (response.code == 401 && auth && store.refreshToken.isNotBlank()) {
+            response.close()
+            refresh()
+            val retry = request.newBuilder().apply {
+                authHeaders.forEach { (k, v) -> header(k, v) }
+            }.build()
+            response = http.newCall(retry).execute()
+        }
+        val text = response.body?.string().orEmpty()
+        val code = response.code
+        response.close()
+        if (code !in 200..299) {
+            throw CinemaApiException(code, errorMessage(text))
+        }
+        json.decodeFromString(text)
+    }
+
+    private fun errorMessage(body: String): String {
+        if (body.isBlank()) return "Request failed"
+        return try {
+            val element = json.parseToJsonElement(body)
+            val obj = element as? JsonObject
+            when (val detail = obj?.get("detail")) {
+                is JsonPrimitive -> detail.content
+                is JsonArray -> detail.joinToString(" ") { item ->
+                    (item as? JsonObject)?.get("msg")?.let { msg ->
+                        (msg as? JsonPrimitive)?.content ?: msg.toString()
+                    } ?: item.toString()
+                }
+                is JsonObject -> detail.toString()
+                else -> body.take(300)
+            }
+        } catch (_: Exception) {
+            body.take(300)
+        }
+    }
+
+    private fun buildQuery(vararg pairs: Pair<String, String?>): String {
+        val query = pairs.filter { !it.second.isNullOrBlank() }
+            .joinToString("&") { (k, v) ->
+                "$k=" + java.net.URLEncoder.encode(v, "UTF-8")
+            }
+        return if (query.isEmpty()) "" else "?$query"
+    }
+
+    private companion object {
+        val JSON = "application/json; charset=utf-8".toMediaType()
+    }
+}

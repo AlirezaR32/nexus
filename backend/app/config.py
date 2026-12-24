@@ -2,7 +2,7 @@
 import os
 from pathlib import Path
 
-APP_VERSION = "1.0.5"
+APP_VERSION = "1.1.0"
 
 def _env(name: str, default: str) -> str:
     return os.environ.get(name, default).strip()
@@ -97,6 +97,10 @@ for _d in (DATA_DIR, TRASH_DIR, BACKUP_DIR, WORKSPACE):
 ARIA2_RPC = _env("NEXUS_ARIA2_RPC", "http://127.0.0.1:6800/jsonrpc")
 ARIA2_SECRET = _env("NEXUS_ARIA2_SECRET", "")
 ARIA2_DIR = _env("NEXUS_ARIA2_DIR", "/srv/downloads")
+# Optional local proxy used when a download is pinned to VPN. aria2 talks HTTP
+# proxy; the system xray service exposes one on loopback (see /usr/local/etc/xray).
+# Leave empty to hide the VPN option.
+DOWNLOAD_PROXY_URL = _env("NEXUS_DOWNLOAD_PROXY_URL", "http://127.0.0.1:10809")
 
 # xray binary used by the VPN page for real per-node connection tests. Each test
 # starts a short-lived loopback client; the system xray service is not touched.
@@ -110,3 +114,42 @@ JELLYFIN_API_KEY = _env("NEXUS_JELLYFIN_API_KEY", "")
 # TMDB metadata/cover lookup for the Cinema page (optional).
 TMDB_API_KEY = _env("NEXUS_TMDB_API_KEY", "")
 TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p/w500"
+
+# ---------------------------------------------------------------------------
+# Cinema platform (v1.1). LAN-only personal cinema: independent accounts,
+# device pairing, playback sessions and a DB-backed media library.
+# ---------------------------------------------------------------------------
+# Access tokens are short-lived; refresh tokens rotate on every use.
+CINEMA_ACCESS_TTL_S = max(60, int(_env("NEXUS_CINEMA_ACCESS_TTL_S", "3600")))
+CINEMA_REFRESH_TTL_S = max(3600, int(_env("NEXUS_CINEMA_REFRESH_TTL_S", str(30 * 24 * 3600))))
+CINEMA_ALLOW_REGISTRATION = _flag("NEXUS_CINEMA_ALLOW_REGISTRATION", "1")
+CINEMA_MAX_ACTIVE_SESSIONS = max(1, min(16, int(_env("NEXUS_CINEMA_MAX_SESSIONS", "4"))))
+CINEMA_PAIRING_TTL_S = max(60, int(_env("NEXUS_CINEMA_PAIRING_TTL_S", "600")))
+
+# Library roots default to the file-manager roots; override to narrow the scan.
+CINEMA_ROOTS = [p for p in _env("NEXUS_CINEMA_ROOTS", "").split(":") if p] or list(FILE_ROOTS)
+CINEMA_SCAN_DEPTH = max(1, min(32, int(_env("NEXUS_CINEMA_SCAN_DEPTH", "12"))))
+CINEMA_SCAN_LIMIT = max(100, int(_env("NEXUS_CINEMA_SCAN_LIMIT", "50000")))
+CINEMA_SCAN_MIN_INTERVAL_S = max(0, int(_env("NEXUS_CINEMA_SCAN_MIN_INTERVAL_S", "30")))
+CINEMA_AUTO_SCAN = _flag("NEXUS_CINEMA_AUTO_SCAN", "1")
+CINEMA_DOWNLOAD_DIR = _env("NEXUS_CINEMA_DOWNLOAD_DIR", "/home/alireza/media/Downloads")
+CINEMA_POSTER_DIR = DATA_DIR / "cinema" / "posters"
+CINEMA_BACKDROP_DIR = DATA_DIR / "cinema" / "backdrops"
+CINEMA_HISTORY_MIN_POSITION_S = max(1, int(_env("NEXUS_CINEMA_HISTORY_MIN_POSITION_S", "30")))
+CINEMA_COMPLETED_PERCENT = min(100.0, max(50.0, float(_env("NEXUS_CINEMA_COMPLETED_PERCENT", "92"))))
+
+# Film2Media online catalog (search + post pages). The site is only used from
+# the admin panel; download links are handed to aria2, never fetched by NEXUS.
+FILM2MEDIA_BASE = _env("NEXUS_FILM2MEDIA_BASE", "https://www.f2mkadr.top").rstrip("/")
+FILM2MEDIA_MIRRORS = [m.rstrip("/") for m in _env(
+    "NEXUS_FILM2MEDIA_MIRRORS",
+    "https://www.f2mkadr.top,https://www.myf2ms.top,https://myf2ms.top",
+).split(",") if m.strip()]
+FILM2MEDIA_TIMEOUT_S = max(3, min(60, int(_env("NEXUS_FILM2MEDIA_TIMEOUT_S", "20"))))
+FILM2MEDIA_USER_AGENT = _env(
+    "NEXUS_FILM2MEDIA_USER_AGENT",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+FFPROBE_BIN = _env("NEXUS_FFPROBE", "/usr/bin/ffprobe")
+

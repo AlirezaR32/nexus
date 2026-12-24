@@ -105,7 +105,7 @@ function Inner({ me, onLogout }: { me: Me; onLogout: () => void }) {
       case "vpn":
         return <VPN />;
       case "cinema":
-        return <Cinema />;
+        return <Cinema role={me.role} />;
       case "terminal":
         return (
           <Suspense fallback={<div className="p-6 text-[12px] text-slate-500">Loading terminal…</div>}>

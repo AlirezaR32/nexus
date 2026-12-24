@@ -26,7 +26,7 @@ export const NAV: { id: Route; label: string; icon: string; hint: string; adminO
   { id: "files", label: "Files", icon: "folder", hint: "File manager: browse, edit, upload" },
   { id: "downloads", label: "Downloads", icon: "download", hint: "aria2 queue, speed, folder" },
   { id: "vpn", label: "VPN", icon: "vpn", hint: "Subscriptions, nodes, tests", adminOnly: true },
-  { id: "cinema", label: "Cinema", icon: "film", hint: "Media library, Jellyfin, covers" },
+  { id: "cinema", label: "Cinema", icon: "film", hint: "Media library, Film2Media, covers" },
   { id: "terminal", label: "Terminal", icon: "terminal", hint: "PTY shell", adminOnly: true },
   { id: "approvals", label: "Approvals", icon: "approvals", hint: "Gate for risky actions" },
   { id: "logs", label: "Logs & Audit", icon: "logs", hint: "journald, audit trail" },

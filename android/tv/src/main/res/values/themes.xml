@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.NexusCinema" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#07080B</item>
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:colorAccent">#3DDBD9</item>
+    </style>
+</resources>

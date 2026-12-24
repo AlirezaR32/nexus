@@ -37,6 +37,7 @@ export default function Downloads() {
   const [limit, setLimit] = useState(0);
   const [inited, setInited] = useState(false);
   const [adding, setAdding] = useState(false);
+  const [viaVpn, setViaVpn] = useState(false);
   const [browse, setBrowse] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
 
@@ -57,8 +58,15 @@ export default function Downloads() {
     if (!urls.trim() || adding) return;
     setAdding(true);
     try {
-      const r: any = await api.post("/api/downloads", { urls, dir: dir.trim() || undefined });
-      toast.push(`Added ${r.gids?.length ?? 1} download${(r.gids?.length ?? 1) > 1 ? "s" : ""}`, "ok");
+      const r: any = await api.post("/api/downloads", {
+        urls,
+        dir: dir.trim() || undefined,
+        via_vpn: viaVpn && !!engine?.vpn_available,
+      });
+      toast.push(
+        `Added ${r.gids?.length ?? 1} download${(r.gids?.length ?? 1) > 1 ? "s" : ""}${viaVpn ? " via VPN" : ""}`,
+        "ok"
+      );
       setUrls("");
       reload();
     } catch (e: any) {
@@ -133,6 +141,18 @@ export default function Downloads() {
           <Button variant="ghost" onClick={() => setBrowse(true)}>
             <Icon name="folder" size={12} /> Browse
           </Button>
+          <label
+            className="flex items-center gap-1.5 text-[11.5px] text-slate-300"
+            title={engine?.vpn_proxy ? `Route this download through ${engine.vpn_proxy}` : "VPN proxy not configured"}
+          >
+            <input
+              type="checkbox"
+              checked={viaVpn && !!engine?.vpn_available}
+              disabled={!engine?.vpn_available}
+              onChange={(e) => setViaVpn(e.target.checked)}
+            />
+            <Icon name="vpn" size={12} /> VPN
+          </label>
           <Button variant="primary" onClick={add} disabled={adding || !urls.trim()}>
             {adding ? <Spinner /> : <Icon name="plus" size={12} />} Add
           </Button>

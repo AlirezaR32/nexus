@@ -38,13 +38,17 @@ export default function Downloads() {
   const [inited, setInited] = useState(false);
   const [adding, setAdding] = useState(false);
   const [viaVpn, setViaVpn] = useState(false);
+  const [route, setRoute] = useState<"default" | "direct" | "vpn">("default");
   const [browse, setBrowse] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
 
   const engine = data?.engine;
   const stats = data?.stats;
+  const vpn = data?.vpn;
+  const defaultRoute: string = data?.default_route || "direct";
   const items: any[] = data?.items ?? [];
   const dirs: string[] = data?.dirs ?? [];
+  const vpnAvailable = !!engine?.vpn_available;
 
   useEffect(() => {
     if (engine && !inited) {
@@ -58,13 +62,18 @@ export default function Downloads() {
     if (!urls.trim() || adding) return;
     setAdding(true);
     try {
-      const r: any = await api.post("/api/downloads", {
-        urls,
-        dir: dir.trim() || undefined,
-        via_vpn: viaVpn && !!engine?.vpn_available,
-      });
+      const body: any = { urls, dir: dir.trim() || undefined };
+      if (route === "default") {
+        body.route = "default";
+        body.via_vpn = viaVpn;
+      } else {
+        body.route = route;
+      }
+      const r: any = await api.post("/api/downloads", body);
+      const dups = r.duplicates?.length ?? 0;
       toast.push(
-        `Added ${r.gids?.length ?? 1} download${(r.gids?.length ?? 1) > 1 ? "s" : ""}${viaVpn ? " via VPN" : ""}`,
+        `Added ${r.gids?.length ?? 0} download(s) · route ${r.route || "?"}` +
+          (dups ? ` · ${dups} duplicate(s) skipped` : ""),
         "ok"
       );
       setUrls("");
@@ -106,7 +115,7 @@ export default function Downloads() {
 
   return (
     <div className="space-y-4">
-      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
         <Card><Stat label="Download speed" value={rate(stats?.speed)} hint={`${stats?.active ?? 0} active`} /></Card>
         <Card><Stat label="Waiting" value={stats?.waiting ?? 0} hint="queued" /></Card>
         <Card><Stat label="Finished entries" value={stats?.stopped ?? 0} hint="kept until cleared" /></Card>
@@ -116,6 +125,24 @@ export default function Downloads() {
             value={engine?.version ? `aria2 ${engine.version}` : "offline"}
             hint={engine?.dir}
             tone={engine?.version ? "ok" : "warn"}
+          />
+        </Card>
+        <Card>
+          <Stat
+            label="VPN route"
+            value={
+              vpn?.status === "external"
+                ? vpn?.healthy
+                  ? "external ✓"
+                  : "external ✗"
+                : vpn?.configured
+                  ? vpn?.healthy
+                    ? "healthy"
+                    : "down"
+                  : "unconfigured"
+            }
+            hint={vpn?.proxy_url || "set a node on the Telegram page"}
+            tone={vpn?.healthy ? "ok" : "warn"}
           />
         </Card>
       </div>
@@ -141,18 +168,22 @@ export default function Downloads() {
           <Button variant="ghost" onClick={() => setBrowse(true)}>
             <Icon name="folder" size={12} /> Browse
           </Button>
-          <label
-            className="flex items-center gap-1.5 text-[11.5px] text-slate-300"
-            title={engine?.vpn_proxy ? `Route this download through ${engine.vpn_proxy}` : "VPN proxy not configured"}
-          >
-            <input
-              type="checkbox"
-              checked={viaVpn && !!engine?.vpn_available}
-              disabled={!engine?.vpn_available}
-              onChange={(e) => setViaVpn(e.target.checked)}
-            />
-            <Icon name="vpn" size={12} /> VPN
-          </label>
+          <div className="flex items-center gap-2" title={!vpnAvailable ? "VPN proxy not configured (NEXUS_DOWNLOAD_PROXY_URL)" : "Route this download through the VPN proxy"}>
+            <span className="text-[11.5px] text-slate-400">Route</span>
+            {["default", "direct", "vpn"].map((r) => (
+              <Button key={r} size="sm" variant={route === r ? "primary" : "ghost"}
+                disabled={r === "vpn" && !vpnAvailable}
+                onClick={() => setRoute(r as "default" | "direct" | "vpn")}>
+                {r === "default" ? `Default (${defaultRoute})` : r === "direct" ? "Direct" : "VPN"}
+              </Button>
+            ))}
+          </div>
+          {route === "default" && vpnAvailable && (
+            <label className="flex items-center gap-1.5 text-[11.5px] text-slate-300">
+              <input type="checkbox" checked={viaVpn} onChange={(e) => setViaVpn(e.target.checked)} />
+              <Icon name="vpn" size={12} /> pin to VPN
+            </label>
+          )}
           <Button variant="primary" onClick={add} disabled={adding || !urls.trim()}>
             {adding ? <Spinner /> : <Icon name="plus" size={12} />} Add
           </Button>
@@ -206,6 +237,12 @@ export default function Downloads() {
                   <span className="min-w-0 flex-1 truncate text-[12.5px] text-slate-200" title={it.path || it.name}>
                     {it.name && it.name !== it.gid ? it.name : "Resolving link…"}
                   </span>
+                  {it.route === "vpn" && (
+                    <Badge tone={it.route_status === "unavailable" ? "danger" : it.actual_route === "vpn" ? "info" : "muted"} dot>
+                      {it.actual_route === "vpn" ? "VPN" : it.actual_route === "vpn_unavailable" ? "VPN lost" : `VPN · ${it.route_status || "?"}`}
+                    </Badge>
+                  )}
+                  {it.route === "direct" && <Badge tone="muted">Direct</Badge>}
                   <Badge tone={STATUS_TONE[it.status] || "neutral"} dot>{statusLabel(it.status)}</Badge>
                   <div className="flex shrink-0 items-center gap-0.5">
                     {active && (
@@ -218,11 +255,23 @@ export default function Downloads() {
                         Resume
                       </Button>
                     )}
+                    {(it.status === "error" || it.status === "removed" || it.status === "complete") && (
+                      <Button size="sm" variant="ghost" disabled={busy === `rt:${it.gid}` || !it.url}
+                        title="Re-add this download (keeps its route)"
+                        onClick={() => act("/api/downloads/retry", { gid: it.gid }, "Re-queued", `rt:${it.gid}`)}>
+                        {busy === `rt:${it.gid}` ? <Spinner /> : <Icon name="restart" size={11} />} Retry
+                      </Button>
+                    )}
                     <Button size="sm" variant="ghost" onClick={() => remove(it)} disabled={busy === `rm:${it.gid}`} title="Stop and remove from the queue">
                       {busy === `rm:${it.gid}` ? <Spinner /> : <Icon name="trash" size={11} />}
                     </Button>
                   </div>
                 </div>
+                {it.route === "vpn" && it.route_status === "unavailable" && (
+                  <div className="mt-1.5 rounded-lg border border-warn/25 bg-warn/[0.06] px-2.5 py-1.5 text-2xs text-warn">
+                    VPN proxy is unavailable — this download stays paused until the proxy recovers. It is never re-routed to direct automatically.
+                  </div>
+                )}
                 <div className="mt-1.5"><Meter value={it.percent} tone={it.status === "error" ? "danger" : "auto"} height={4} /></div>
                 <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-2xs text-slate-500">
                   <span className="text-slate-400">{it.percent}%</span>

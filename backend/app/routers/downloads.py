@@ -424,6 +424,13 @@ def downloads_retry(body: RetryIn, request: Request):
     route = _resolve_route(body.route or meta.route)
     gid = _add_uri(meta.url, meta.dir or config.ARIA2_DIR, route,
                    meta.added_by, meta.title)
+    # The re-added download must not linger next to its paused/error/stopped
+    # predecessor: drop the old daemon entry and its result row.
+    for cleanup in ("aria2.remove", "aria2.removeDownloadResult"):
+        try:
+            _rpc(cleanup, [body.gid])
+        except HTTPException:
+            pass
     with SessionLocal() as db:
         old = db.scalar(select(DownloadMeta).where(DownloadMeta.gid == body.gid))
         if old is not None:

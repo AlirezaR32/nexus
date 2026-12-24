@@ -327,7 +327,7 @@ def list_notifications(limit: int = 100, unread_only: bool = False) -> list[dict
             stmt = stmt.where(Notification.read.is_(False))
         rows = db.scalars(stmt).all()
         return [{"id": r.id, "kind": r.kind, "level": r.level, "title": r.title,
-                 "message": r.message, "read": r.read,
+                 "message": r.message, "read": r.read, "dedup_key": r.dedup_key,
                  "created_at": r.created_at.isoformat() if r.created_at else None,
                  "recovered_at": r.recovered_at.isoformat() if r.recovered_at else None}
                 for r in rows]

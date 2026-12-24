@@ -1,269 +1,467 @@
-import { useEffect, useRef, useState } from "react";
-import { api } from "../lib/api";
-import { usePoll } from "../lib/hooks";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Icon from "../components/Icon";
-import { Badge, Button, Card, Empty, ErrorNote, Modal, Spinner, Stat, useToast } from "../components/ui";
+import {
+  Badge,
+  Button,
+  Card,
+  Empty,
+  ErrorNote,
+  Modal,
+  Spinner,
+  Tabs,
+  useToast,
+} from "../components/ui";
+import MovieCard from "../components/cinema/MovieCard";
+import MovieDetail from "../components/cinema/MovieDetail";
+import OnlinePanel from "../components/cinema/OnlinePanel";
+import DevicesPanel from "../components/cinema/DevicesPanel";
+import JellyfinPanel from "../components/cinema/JellyfinPanel";
+import { api, qs } from "../lib/api";
 import { bytes } from "../lib/format";
+import {
+  durationLabel,
+  titleFor,
+  type CinemaStats,
+  type LibraryResponse,
+  type MediaItem,
+  type ScanStatus,
+} from "../lib/cinemaTypes";
 
-type LocalItem = {
-  name: string;
-  path: string;
-  size: number;
-  mtime: number;
-  ext: string;
-  play_url: string;
-  stream_url: string;
-};
+type Tab = "library" | "online" | "jellyfin" | "devices";
+type Sort = "title" | "added" | "year" | "rating" | "size";
 
-type JfItem = {
-  id: string;
-  name: string;
-  type: string;
-  year?: number;
-  overview?: string;
-  duration_s?: number;
-  genres?: string[];
-  image_url?: string;
-  play_url?: string;
-};
+const PAGE = 48;
 
-export default function Cinema() {
+export default function Cinema({ role }: { role?: string } = {}) {
   const toast = useToast();
-  const { data, error, loading, reload } = usePoll<any>("/api/cinema", 15000);
-  const jfStatus = usePoll<any>("/api/cinema/jellyfin/status", 15000);
-  const [tab, setTab] = useState<"local" | "jellyfin">("local");
-  const [playing, setPlaying] = useState<{ url: string; name: string; stream?: boolean } | null>(null);
-  const [jfItems, setJfItems] = useState<JfItem[]>([]);
-  const [jfLoading, setJfLoading] = useState(false);
-  const [jfErr, setJfErr] = useState<string | null>(null);
-  const [downloadUrl, setDownloadUrl] = useState("");
-  const [downloadDir, setDownloadDir] = useState("");
-  const [adding, setAdding] = useState(false);
-  const [coverTitle, setCoverTitle] = useState("");
-  const [coverResult, setCoverResult] = useState<any>(null);
-  const [coverBusy, setCoverBusy] = useState(false);
+  const canManage = role === "admin" || role === "operator";
+  const [tab, setTab] = useState<Tab>("library");
+  const [stats, setStats] = useState<CinemaStats | null>(null);
+  const [statsError, setStatsError] = useState<string | null>(null);
 
-  const locals: LocalItem[] = data?.items ?? [];
+  const [q, setQ] = useState("");
+  const [genre, setGenre] = useState("");
+  const [year, setYear] = useState("");
+  const [sort, setSort] = useState<Sort>("title");
+  const [order, setOrder] = useState<"asc" | "desc">("asc");
+  const [limit, setLimit] = useState(PAGE);
+  const [data, setData] = useState<LibraryResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
-  const loadJellyfin = async () => {
-    setJfLoading(true);
-    setJfErr(null);
+  const [selected, setSelected] = useState<MediaItem | null>(null);
+  const [playing, setPlaying] = useState<{ item: MediaItem; mode: "direct" | "remux" } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [scanBusy, setScanBusy] = useState(false);
+  const pollRef = useRef<number | null>(null);
+
+  const loadStats = useCallback(async () => {
     try {
-      const r: any = await api.get("/api/cinema/jellyfin/items?limit=120");
-      setJfItems(r.items || []);
+      const s = await api.get<CinemaStats>("/api/cinema/v1/admin/stats");
+      setStats(s);
+      setStatsError(null);
     } catch (e: any) {
-      setJfErr(e.message);
-      setJfItems([]);
-    } finally {
-      setJfLoading(false);
+      setStatsError(e.message);
     }
-  };
+  }, []);
+
+  const loadLibrary = useCallback(async (reset = false) => {
+    setLoading(true);
+    try {
+      const r = await api.get<LibraryResponse>(
+        "/api/cinema/v1/admin/library" +
+          qs({
+            q: q || undefined,
+            genre: genre || undefined,
+            year: year || undefined,
+            sort,
+            order: order || undefined,
+            limit: reset ? PAGE : limit,
+            offset: 0,
+            include_hidden: canManage || undefined,
+          })
+      );
+      setData(r);
+      setError(null);
+      if (reset) setLimit(PAGE);
+    } catch (e: any) {
+      setError(e.message);
+    } finally {
+      setLoading(false);
+    }
+  }, [q, genre, year, sort, order, limit, canManage]);
 
   useEffect(() => {
-    if (tab === "jellyfin") loadJellyfin();
-  }, [tab]);
+    loadStats();
+  }, [loadStats]);
 
-  const addDownload = async () => {
-    if (!downloadUrl.trim() || adding) return;
-    setAdding(true);
+  useEffect(() => {
+    loadLibrary(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [q, genre, year, sort, order, limit]);
+
+  // Keep scan progress fresh while a scan runs.
+  useEffect(() => {
+    if (!stats?.scan.running && !data?.scan.running) return;
+    const id = window.setInterval(() => {
+      loadStats();
+      loadLibrary(false);
+    }, 2000);
+    return () => window.clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stats?.scan.running, data?.scan.running]);
+
+  useEffect(() => () => {
+    if (pollRef.current) window.clearInterval(pollRef.current);
+  }, []);
+
+  const scan = async (force = false) => {
+    setScanBusy(true);
     try {
-      const r: any = await api.post("/api/cinema/download", {
-        urls: downloadUrl,
-        dir: downloadDir.trim() || undefined,
-      });
-      toast.push(`Scheduled ${r.gids?.length ?? 1} download(s)`, "ok");
-      setDownloadUrl("");
+      const r = await api.post<ScanStatus>("/api/cinema/v1/admin/scan", { force, wait: 5 });
+      toast.push(r.running ? "Scan started" : "Scan queued", "ok");
+      await loadStats();
+      await loadLibrary(false);
     } catch (e: any) {
       toast.push(e.message, "danger");
     } finally {
-      setAdding(false);
+      setScanBusy(false);
     }
   };
 
-  const fetchCover = async () => {
-    if (!coverTitle.trim() || coverBusy) return;
-    setCoverBusy(true);
-    setCoverResult(null);
+  const refreshItem = async (id: number) => {
     try {
-      const r: any = await api.post("/api/cinema/cover", { title: coverTitle.trim() });
-      setCoverResult(r);
-      toast.push("Cover fetched", "ok");
+      const item = await api.get<MediaItem>(`/api/cinema/v1/admin/media/${id}`);
+      setSelected(item);
+      setData((d) =>
+        d ? { ...d, items: d.items.map((i) => (i.id === id ? item : i)) } : d
+      );
+    } catch (e: any) {
+      toast.push(e.message, "danger");
+    }
+  };
+
+  const fetchMetadata = async () => {
+    if (!selected) return;
+    setBusy(true);
+    try {
+      const item = await api.post<MediaItem>(
+        `/api/cinema/v1/admin/media/${selected.id}/metadata`,
+        {}
+      );
+      setSelected(item);
+      setData((d) =>
+        d ? { ...d, items: d.items.map((i) => (i.id === item.id ? item : i)) } : d
+      );
+      toast.push("Metadata updated from TMDB", "ok");
     } catch (e: any) {
       toast.push(e.message, "danger");
     } finally {
-      setCoverBusy(false);
+      setBusy(false);
     }
   };
+
+  const toggleHidden = async (hidden: boolean) => {
+    if (!selected) return;
+    try {
+      await api.post(`/api/cinema/v1/admin/media/${selected.id}/hidden`, { hidden });
+      toast.push(hidden ? "Hidden from clients" : "Visible to clients", "ok");
+      setSelected(null);
+      await loadLibrary(false);
+    } catch (e: any) {
+      toast.push(e.message, "danger");
+    }
+  };
+
+  const forget = async () => {
+    if (!selected) return;
+    if (!window.confirm("Remove this title from the library? The file on disk is not deleted.")) return;
+    try {
+      await api.del(`/api/cinema/v1/admin/media/${selected.id}`);
+      toast.push("Removed from library (file untouched)", "ok");
+      setSelected(null);
+      await loadLibrary(true);
+    } catch (e: any) {
+      toast.push(e.message, "danger");
+    }
+  };
+
+  const cleanupMissing = async () => {
+    try {
+      const r: any = await api.post("/api/cinema/v1/admin/library/cleanup-missing");
+      toast.push(`Removed ${r.removed} missing row(s)`, "ok");
+      await loadStats();
+      await loadLibrary(false);
+    } catch (e: any) {
+      toast.push(e.message, "danger");
+    }
+  };
+
+  const items = data?.items ?? [];
+  const total = data?.total ?? 0;
+  const scanInfo: ScanStatus | undefined = data?.scan ?? stats?.scan;
+  const filtered = !!(q || genre || year);
+
+  const subtitleCount = useMemo(
+    () => items.reduce((n, i) => n + (i.subtitles?.length || 0), 0),
+    [items]
+  );
 
   return (
     <div className="space-y-4">
       {/* Stats */}
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <Card>
-          <Stat label="Local videos" value={locals.length} hint="scanned roots" />
-        </Card>
-        <Card>
-          <Stat label="Jellyfin" value={jfStatus.data?.http_ok ? "online" : "offline"} hint={jfStatus.data?.url} tone={jfStatus.data?.http_ok ? "ok" : "warn"} />
-        </Card>
-        <Card>
-          <Stat label="Jellyfin API" value={jfStatus.data?.api_key_set ? "configured" : "not set"} hint="NEXUS_JELLYFIN_API_KEY" tone={jfStatus.data?.api_key_set ? "ok" : "default"} />
-        </Card>
-        <Card>
-          <Stat label="TMDB" value={data?.tmdb_configured ? "configured" : "not set"} hint="NEXUS_TMDB_API_KEY" tone={data?.tmdb_configured ? "ok" : "default"} />
-        </Card>
-      </div>
-
-      {/* Tabs */}
-      <div className="flex gap-2">
-        <Button variant={tab === "local" ? "primary" : "ghost"} onClick={() => setTab("local")}>
-          <Icon name="film" size={12} /> Local files
-        </Button>
-        <Button variant={tab === "jellyfin" ? "primary" : "ghost"} onClick={() => setTab("jellyfin")}>
-          <Icon name="play" size={12} /> Jellyfin
-        </Button>
-      </div>
-
-      {error && <ErrorNote>{error}</ErrorNote>}
-
-      {/* Local tab */}
-      {tab === "local" && (
-        <Card title="Local video library" icon="film" subtitle="click a card to play; large focus for TV remote" bodyClass="p-0">
-          {loading && !data && <div className="p-4"><Spinner /></div>}
-          <div className="grid grid-cols-2 gap-3 p-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
-            {locals.map((it) => (
-              <button
-                key={it.path}
-                onClick={() => setPlaying({ url: it.play_url, name: it.name, stream: false })}
-                className="group flex flex-col overflow-hidden rounded-xl border border-white/[0.06] bg-ink-900/60 text-left transition hover:border-accent/40 focus:outline-none focus:ring-2 focus:ring-accent/60"
-              >
-                <div className="grid aspect-video place-items-center bg-ink-800 text-slate-600">
-                  <Icon name="play" size={32} />
-                </div>
-                <div className="p-2">
-                  <div className="truncate text-[12.5px] font-medium text-slate-200" title={it.name}>{it.name}</div>
-                  <div className="mt-0.5 text-2xs text-slate-500">{it.ext.toUpperCase()} · {bytes(it.size)}</div>
-                </div>
-              </button>
-            ))}
+          <div className="label">Library</div>
+          <div className="mt-1 text-[22px] font-semibold text-slate-100">
+            {stats?.library.total ?? "—"}
+            <span className="ml-2 text-[12px] font-normal text-slate-500">
+              {stats?.library.movies ?? 0} movies · {stats?.library.episodes ?? 0} episodes
+            </span>
           </div>
-          {!loading && locals.length === 0 && (
-            <div className="p-4">
-              <Empty icon="film">No video files found in the allowed roots.</Empty>
-            </div>
-          )}
-        </Card>
-      )}
-
-      {/* Jellyfin tab */}
-      {tab === "jellyfin" && (
-        <Card title="Jellyfin library" icon="play" subtitle="items from the media server" bodyClass="p-0">
-          {jfLoading && <div className="p-4"><Spinner /></div>}
-          {jfErr && <div className="p-4"><ErrorNote>{jfErr}</ErrorNote></div>}
-          <div className="grid grid-cols-2 gap-3 p-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
-            {jfItems.map((it) => (
-              <button
-                key={it.id}
-                onClick={() => it.play_url && window.open(it.play_url, "_blank")}
-                className="group flex flex-col overflow-hidden rounded-xl border border-white/[0.06] bg-ink-900/60 text-left transition hover:border-accent/40 focus:outline-none focus:ring-2 focus:ring-accent/60"
-              >
-                <div className="aspect-[2/3] w-full overflow-hidden bg-ink-800">
-                  {it.image_url ? (
-                    <img src={it.image_url} alt={it.name} className="h-full w-full object-cover" loading="lazy" />
-                  ) : (
-                    <div className="grid h-full place-items-center text-slate-600">
-                      <Icon name="film" size={32} />
-                    </div>
-                  )}
-                </div>
-                <div className="p-2">
-                  <div className="truncate text-[12.5px] font-medium text-slate-200" title={it.name}>{it.name}</div>
-                  <div className="mt-0.5 text-2xs text-slate-500">
-                    {it.year ? `${it.year} · ` : ""}{it.type}
-                    {it.duration_s ? ` · ${Math.round(it.duration_s / 60)}m` : ""}
-                  </div>
-                </div>
-              </button>
-            ))}
-          </div>
-          {!jfLoading && jfItems.length === 0 && !jfErr && (
-            <div className="p-4">
-              <Empty icon="film">
-                {jfStatus.data?.api_key_set ? "No items returned." : "Set NEXUS_JELLYFIN_API_KEY to browse Jellyfin."}
-              </Empty>
-            </div>
-          )}
-          <div className="border-t border-white/[0.05] p-3">
-            <Button size="sm" variant="ghost" onClick={loadJellyfin} disabled={jfLoading}>
-              <Icon name="refresh" size={12} /> Reload
-            </Button>
+          <div className="mt-1 text-2xs text-slate-500">
+            {bytes(stats?.library.size)} on disk
+            {stats?.library.hidden ? ` · ${stats.library.hidden} hidden` : ""}
+            {stats?.library.missing ? ` · ${stats.library.missing} missing` : ""}
           </div>
         </Card>
-      )}
-
-      {/* Schedule download */}
-      <Card title="Schedule a download" icon="download" subtitle="paste a link; aria2 fetches it for future watching">
-        <div className="flex flex-col gap-2 sm:flex-row">
-          <input
-            className="field min-w-0 flex-1 font-mono text-[11.5px]"
-            placeholder="https://example.com/movie.mkv"
-            value={downloadUrl}
-            onChange={(e) => setDownloadUrl(e.target.value)}
-          />
-          <input
-            className="field w-full sm:w-48 font-mono text-[11.5px]"
-            placeholder="/srv/downloads"
-            value={downloadDir}
-            onChange={(e) => setDownloadDir(e.target.value)}
-          />
-          <Button variant="primary" onClick={addDownload} disabled={adding || !downloadUrl.trim()}>
-            {adding ? <Spinner /> : <Icon name="plus" size={12} />} Schedule
-          </Button>
-        </div>
-        <p className="mt-2 text-2xs text-slate-500">
-          Files land in the chosen folder and appear in the Local tab on the next scan. Manage progress on the Downloads page.
-        </p>
-      </Card>
-
-      {/* Cover fetch */}
-      <Card title="Auto-download cover" icon="eye" subtitle="TMDB metadata + poster (needs NEXUS_TMDB_API_KEY)">
-        <div className="flex flex-col gap-2 sm:flex-row">
-          <input
-            className="field min-w-0 flex-1 text-[11.5px]"
-            placeholder="Movie title"
-            value={coverTitle}
-            onChange={(e) => setCoverTitle(e.target.value)}
-          />
-          <Button variant="primary" onClick={fetchCover} disabled={coverBusy || !coverTitle.trim() || !data?.tmdb_configured}>
-            {coverBusy ? <Spinner /> : <Icon name="download" size={12} />} Fetch cover
-          </Button>
-        </div>
-        {coverResult && (
-          <div className="mt-3 flex gap-3">
-            {coverResult.cover_url && (
-              <img src={coverResult.cover_url} alt={coverResult.title} className="h-24 w-16 rounded object-cover" />
+        <Card>
+          <div className="label">Last scan</div>
+          <div className="mt-1 flex items-center gap-2 text-[13px] text-slate-200">
+            {scanInfo?.running ? (
+              <>
+                <Spinner /> scanning {scanInfo.current_root ? scanInfo.current_root.split("/").pop() : ""}
+              </>
+            ) : stats?.last_scan?.finished_at ? (
+              <>
+                <Icon name="check" size={13} className="text-good" />
+                {new Date(Number(stats.last_scan.finished_at) * 1000).toLocaleString()}
+              </>
+            ) : (
+              <span className="text-slate-500">never scanned</span>
             )}
-            <div className="min-w-0 flex-1">
-              <div className="text-[13px] font-medium text-slate-200">{coverResult.title} {coverResult.year ? `(${coverResult.year})` : ""}</div>
-              <div className="mt-1 text-2xs text-slate-500 line-clamp-3">{coverResult.overview}</div>
-              {coverResult.cover_path && <div className="mt-1 font-mono text-2xs text-slate-600">{coverResult.cover_path}</div>}
-            </div>
           </div>
-        )}
-      </Card>
+          <div className="mt-1 text-2xs text-slate-500">
+            {scanInfo?.running
+              ? `${scanInfo.scanned ?? 0} files · ${scanInfo.added ?? 0} new`
+              : stats?.last_scan?.scanned != null
+                ? `${stats.last_scan.scanned} files · ${stats.last_scan.added} added · ${stats.last_scan.updated} updated`
+                : "Scan indexes files and reads duration, codecs and subtitles."}
+          </div>
+        </Card>
+        <Card>
+          <div className="label">Cinema accounts</div>
+          <div className="mt-1 text-[22px] font-semibold text-slate-100">
+            {stats?.accounts.users ?? "—"}
+            <span className="ml-2 text-[12px] font-normal text-slate-500">
+              {stats?.accounts.devices ?? 0} devices
+            </span>
+          </div>
+          <div className="mt-1 text-2xs text-slate-500">
+            {stats?.accounts.pending ? `${stats.accounts.pending} waiting for approval · ` : ""}
+            {stats?.accounts.active_sessions ?? 0} active playback session(s)
+          </div>
+        </Card>
+        <Card>
+          <div className="label">Sources</div>
+          <div className="mt-1 flex flex-wrap gap-1.5">
+            <Badge tone="ok" dot>local</Badge>
+            <Badge tone={stats?.jellyfin ? "ok" : "muted"}>Jellyfin</Badge>
+            <Badge tone={stats?.tmdb ? "ok" : "muted"}>TMDB</Badge>
+            <Badge tone={stats?.online?.base ? "info" : "muted"}>Film2Media</Badge>
+          </div>
+          <div className="mt-2 text-2xs text-slate-500">
+            {stats?.ffmpeg ? "ffmpeg available for remux" : "no ffmpeg — direct play only"}
+            {scanInfo?.truncated ? " · scan truncated" : ""}
+          </div>
+        </Card>
+      </div>
 
-      {/* Player modal */}
-      <Modal open={!!playing} onClose={() => setPlaying(null)} title={playing?.name || "Player"}>
+      {statsError && <ErrorNote>{statsError}</ErrorNote>}
+
+      <Tabs
+        value={tab}
+        onChange={(id) => setTab(id as Tab)}
+        tabs={[
+          { id: "library", label: "Library", count: total || undefined },
+          { id: "online", label: "Online" },
+          { id: "jellyfin", label: "Jellyfin" },
+          { id: "devices", label: "Devices", count: stats?.accounts.pending || undefined },
+        ]}
+      />
+
+      {tab === "library" && (
+        <>
+          <Card bodyClass="p-3">
+            <div className="flex flex-col gap-2 lg:flex-row lg:items-center">
+              <div className="relative min-w-0 flex-1">
+                <Icon name="search" size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-600" />
+                <input
+                  className="field pl-8"
+                  placeholder="Search title, series or overview…"
+                  value={q}
+                  onChange={(e) => {
+                    setQ(e.target.value);
+                    setLimit(PAGE);
+                  }}
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <select className="field w-auto min-w-[120px]" value={genre}
+                  onChange={(e) => { setGenre(e.target.value); setLimit(PAGE); }}>
+                  <option value="">All genres</option>
+                  {(data?.facets.genres || []).map(([g, n]) => (
+                    <option key={g} value={g}>{g} ({n})</option>
+                  ))}
+                </select>
+                <select className="field w-auto min-w-[100px]" value={year}
+                  onChange={(e) => { setYear(e.target.value); setLimit(PAGE); }}>
+                  <option value="">All years</option>
+                  {(data?.facets.years || []).map(([y, n]) => (
+                    <option key={y} value={y}>{y} ({n})</option>
+                  ))}
+                </select>
+                <select className="field w-auto" value={sort}
+                  onChange={(e) => { setSort(e.target.value as Sort); setLimit(PAGE); }}>
+                  <option value="title">Title</option>
+                  <option value="added">Recently added</option>
+                  <option value="year">Year</option>
+                  <option value="rating">Rating</option>
+                  <option value="size">Size</option>
+                </select>
+                <Button size="sm" variant="ghost" onClick={() => setOrder((o) => (o === "asc" ? "desc" : "asc"))}
+                  title="Reverse order">
+                  <Icon name="down" size={12} className={order === "desc" ? "rotate-180" : ""} />
+                </Button>
+                {canManage && (
+                  <>
+                    <Button size="sm" onClick={() => scan(false)} disabled={scanBusy || !!scanInfo?.running}>
+                      {scanBusy || scanInfo?.running ? <Spinner /> : <Icon name="refresh" size={12} />}
+                      Scan
+                    </Button>
+                    <Button size="sm" variant="ghost" onClick={() => scan(true)} disabled={scanBusy || !!scanInfo?.running}>
+                      Force
+                    </Button>
+                    {(stats?.library.missing ?? 0) > 0 && (
+                      <Button size="sm" variant="ghost" onClick={cleanupMissing}>
+                        <Icon name="trash" size={12} /> Clean missing
+                      </Button>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+            {scanInfo?.running && (
+              <div className="mt-3">
+                <div className="mb-1 flex justify-between text-2xs text-slate-500">
+                  <span className="truncate">{scanInfo.current_root}</span>
+                  <span>{scanInfo.scanned ?? 0} scanned · {scanInfo.added ?? 0} new</span>
+                </div>
+                <div className="h-1 overflow-hidden rounded-full bg-white/[0.06]">
+                  <div className="h-full w-1/3 animate-pulse rounded-full bg-accent" />
+                </div>
+              </div>
+            )}
+            {scanInfo?.truncated && (
+              <p className="mt-2 text-2xs text-warn">
+                Scan truncated at {stats?.limits.scan_limit} files. Raise NEXUS_CINEMA_SCAN_LIMIT to index the rest.
+              </p>
+            )}
+          </Card>
+
+          {error && <ErrorNote>{error}</ErrorNote>}
+          {loading && !data && (
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6">
+              {Array.from({ length: 12 }).map((_, i) => (
+                <div key={i} className="aspect-[2/3] animate-pulse rounded-xl bg-ink-900/80" />
+              ))}
+            </div>
+          )}
+
+          {!loading && items.length === 0 && !error && (
+            <Card>
+              <Empty icon="film">
+                {filtered
+                  ? "No titles match these filters."
+                  : stats?.library.total === 0
+                    ? "The library is empty. Point NEXUS_CINEMA_ROOTS at your media folder and run a scan."
+                    : "Nothing to show."}
+              </Empty>
+              {!filtered && canManage && (
+                <div className="mt-3 flex justify-center">
+                  <Button variant="primary" onClick={() => scan(true)} disabled={scanBusy}>
+                    <Icon name="refresh" size={12} /> Scan media folder
+                  </Button>
+                </div>
+              )}
+            </Card>
+          )}
+
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6">
+            {items.map((it) => (
+              <MovieCard key={it.id} item={it} onOpen={setSelected} />
+            ))}
+          </div>
+
+          {items.length > 0 && items.length < total && (
+            <div className="flex justify-center pt-1">
+              <Button onClick={() => setLimit((l) => l + PAGE)} disabled={loading}>
+                {loading ? <Spinner /> : <Icon name="down" size={12} />}
+                Load more ({items.length} of {total})
+              </Button>
+            </div>
+          )}
+
+          {items.length > 0 && (
+            <p className="text-center text-2xs text-slate-600">
+              {total} titles · {subtitleCount} subtitle track(s) indexed
+            </p>
+          )}
+        </>
+      )}
+
+      {tab === "online" && (
+        <OnlinePanel downloadDir={stats?.online.download_dir || "the configured download folder"} />
+      )}
+
+      {tab === "jellyfin" && <JellyfinPanel />}
+
+      {tab === "devices" && <DevicesPanel canManage={canManage} />}
+
+      <MovieDetail
+        item={selected}
+        onClose={() => setSelected(null)}
+        onPlay={(mode) => selected && setPlaying({ item: selected, mode })}
+        onMetadata={fetchMetadata}
+        onToggleHidden={toggleHidden}
+        onForget={forget}
+        busy={busy}
+        tmdbAvailable={!!stats?.tmdb}
+        canManage={canManage}
+      />
+
+      <Modal open={!!playing} onClose={() => setPlaying(null)} title={playing ? titleFor(playing.item) : "Player"} wide>
         {playing && (
           <div className="space-y-2">
             <video
-              src={playing.url}
+              key={playing.mode + playing.item.id}
+              src={
+                playing.mode === "direct"
+                  ? `/api/files/raw?path=${encodeURIComponent(playing.item.file.path || "")}`
+                  : `/api/files/stream?path=${encodeURIComponent(playing.item.file.path || "")}`
+              }
               controls
               autoPlay
               className="w-full rounded-lg bg-black"
               style={{ maxHeight: "70vh" }}
             />
-            <div className="text-2xs text-slate-500">
-              If playback fails for MKV/AVI/TS, use the stream (remux) link instead.
+            <div className="flex flex-wrap items-center justify-between gap-2 text-2xs text-slate-500">
+              <span>
+                {playing.mode === "direct"
+                  ? "Direct play with HTTP Range. MKV/AVI may fail in some browsers."
+                  : "Remux to fragmented MP4 (codec copy, no re-encode). Seeking is limited to buffered data."}
+              </span>
+              <span>{durationLabel(playing.item.duration_s)} · {bytes(playing.item.size)}</span>
             </div>
           </div>
         )}

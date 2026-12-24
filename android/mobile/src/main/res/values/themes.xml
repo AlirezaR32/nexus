@@ -1,0 +1,9 @@
+<resources>
+    <style name="Theme.NexusCinema" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#07080B</item>
+        <item name="android:statusBarColor">#07080B</item>
+        <item name="android:navigationBarColor">#07080B</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:colorAccent">#3DDBD9</item>
+    </style>
+</resources>

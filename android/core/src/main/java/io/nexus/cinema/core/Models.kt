@@ -93,6 +93,9 @@ data class SubtitleTrack(
     val codec: String? = null,
     val embedded: Boolean = false,
     val url: String? = null,
+    val external: Boolean = false,
+    val provider: String? = null,
+    val release: String? = null,
 )
 
 @Serializable
@@ -103,6 +106,18 @@ data class AudioTrack(
     val title: String? = null,
     val codec: String? = null,
     val channels: Int? = null,
+)
+
+@Serializable
+data class CastMember(
+    val name: String = "",
+    val role: String = "",
+)
+
+@Serializable
+data class SeasonGroup(
+    val season: Int = 0,
+    val episodes: List<MediaItem> = emptyList(),
 )
 
 @Serializable
@@ -117,6 +132,9 @@ data class MediaItem(
     val year: Int? = null,
     val overview: String = "",
     val genres: List<String> = emptyList(),
+    val countries: List<String> = emptyList(),
+    val director: String = "",
+    val cast: List<CastMember> = emptyList(),
     val rating: Double? = null,
     @SerialName("duration_s") val durationSeconds: Double? = null,
     val width: Int? = null,
@@ -135,7 +153,12 @@ data class MediaItem(
     @SerialName("audio_tracks") val audioTracks: List<AudioTrack> = emptyList(),
     val file: MediaFile = MediaFile(name = ""),
     @SerialName("resume_position_s") val resumePositionSeconds: Double = 0.0,
+    @SerialName("progress_percent") val progressPercent: Double = 0.0,
     val completed: Boolean = false,
+    val favorite: Boolean = false,
+    val seasons: List<SeasonGroup> = emptyList(),
+    @SerialName("next_episode") val nextEpisode: MediaItem? = null,
+    val similar: List<MediaItem> = emptyList(),
     @SerialName("created_at") val createdAt: String? = null,
 ) {
     val displayTitle: String
@@ -145,6 +168,12 @@ data class MediaItem(
             } else ""
             listOf(seriesName, tag).filter { it.isNotBlank() }.joinToString(" · ")
         } else title.ifBlank { file.name }
+
+    /** Sub line for an episode card, e.g. "S01E02 · The title". */
+    val episodeLabel: String
+        get() = if (season != null && episode != null) {
+            "S%02dE%02d".format(season, episode) + if (title.isNotBlank()) " · $title" else ""
+        } else title
 }
 
 @Serializable
@@ -158,17 +187,59 @@ data class LibraryResponse(
 )
 
 @Serializable
+data class FacetCounts(
+    val movie: Int = 0,
+    val episode: Int = 0,
+    val series: Int = 0,
+    val total: Int = 0,
+)
+
+@Serializable
 data class LibraryFacets(
     val genres: List<List<JsonElement>> = emptyList(),
     val years: List<List<JsonElement>> = emptyList(),
+    val countries: List<List<JsonElement>> = emptyList(),
+    val directors: List<List<JsonElement>> = emptyList(),
+    val actors: List<List<JsonElement>> = emptyList(),
+    val counts: FacetCounts = FacetCounts(),
 ) {
-    /** Facet rows look like ["action", 12]; keep the genre names only. */
-    val genreNames: List<String>
-        get() = genres.mapNotNull { row ->
+    /** Facet rows look like ["action", 12]; keep the names only. */
+    val genreNames: List<String> get() = firstNames(genres)
+    val countryNames: List<String> get() = firstNames(countries)
+    val directorNames: List<String> get() = firstNames(directors)
+    val actorNames: List<String> get() = firstNames(actors)
+    val yearLabels: List<String> get() = firstNames(years)
+
+    private fun firstNames(rows: List<List<JsonElement>>): List<String> =
+        rows.mapNotNull { row ->
             val name = (row.firstOrNull() as? JsonPrimitive)?.content
             if (name.isNullOrBlank()) null else name
         }
 }
+
+@Serializable
+data class GenreGroup(
+    val id: String = "",
+    val name: String = "",
+    val label: String = "",
+    val items: List<MediaItem> = emptyList(),
+)
+
+@Serializable
+data class HomeSection(
+    val id: String = "",
+    val title: String = "",
+    val layout: String = "poster",
+    val items: List<MediaItem> = emptyList(),
+    val groups: List<GenreGroup> = emptyList(),
+)
+
+@Serializable
+data class HomeResponse(
+    val sections: List<HomeSection> = emptyList(),
+    val total: Int = 0,
+    val facets: LibraryFacets = LibraryFacets(),
+)
 
 @Serializable
 data class ScanInfo(
@@ -182,6 +253,13 @@ data class ScanInfo(
 )
 
 @Serializable
+data class OnlineStream(
+    val url: String = "",
+    val kind: String = "direct",
+    val title: String = "",
+)
+
+@Serializable
 data class SessionMedia(
     val id: Int,
     val title: String = "",
@@ -191,13 +269,21 @@ data class SessionMedia(
     val episode: Int? = null,
     @SerialName("duration_s") val durationSeconds: Double? = null,
     @SerialName("poster_url") val posterUrl: String = "",
-)
+    @SerialName("backdrop_url") val backdropUrl: String? = null,
+) {
+    val displayTitle: String
+        get() = if (kind == "episode" && seriesName.isNotBlank()) {
+            val tag = if (season != null && episode != null) "S%02dE%02d".format(season, episode) else ""
+            listOf(seriesName, tag).filter { it.isNotBlank() }.joinToString(" · ")
+        } else title
+}
 
 @Serializable
 data class SessionState(
     val id: String,
-    @SerialName("media_id") val mediaId: Int,
+    @SerialName("media_id") val mediaId: Int = 0,
     val media: SessionMedia? = null,
+    val online: OnlineStream? = null,
     @SerialName("device_id") val deviceId: String = "",
     val status: String = "stopped",
     @SerialName("position_s") val positionSeconds: Double = 0.0,
@@ -207,6 +293,10 @@ data class SessionState(
     val muted: Boolean = false,
     @SerialName("subtitle_index") val subtitleIndex: Int = -1,
     @SerialName("audio_index") val audioIndex: Int = 0,
+    val speed: Double = 1.0,
+    val aspect: String = "fit",
+    @SerialName("next_media_id") val nextMediaId: Int? = null,
+    @SerialName("transfer_from") val transferFrom: String? = null,
     val revision: Long = 0,
     @SerialName("created_at") val createdAt: String? = null,
     @SerialName("updated_at") val updatedAt: String? = null,
@@ -223,6 +313,18 @@ data class CreateSessionRequest(
 )
 
 @Serializable
+data class OnlineSessionRequest(
+    val url: String,
+    val kind: String = "direct",
+    val title: String = "",
+    @SerialName("device_id") val deviceId: String? = null,
+    @SerialName("position_s") val positionSeconds: Double = 0.0,
+)
+
+@Serializable
+data class TransferRequest(@SerialName("device_id") val deviceId: String)
+
+@Serializable
 data class CommandRequest(
     val command: String,
     @SerialName("position_s") val positionSeconds: Double? = null,
@@ -230,6 +332,8 @@ data class CommandRequest(
     val muted: Boolean? = null,
     @SerialName("subtitle_index") val subtitleIndex: Int? = null,
     @SerialName("audio_index") val audioIndex: Int? = null,
+    val speed: Double? = null,
+    val aspect: String? = null,
 )
 
 @Serializable
@@ -268,6 +372,86 @@ data class HistoryResponse(
     val history: List<HistoryEntry> = emptyList(),
 )
 
+@Serializable
+data class SubtitleResult(
+    val provider: String = "",
+    val id: String = "",
+    val language: String = "und",
+    val release: String = "",
+    val title: String = "",
+    val format: String = "",
+    val downloads: Int = 0,
+    val url: String = "",
+)
+
+@Serializable
+data class SubtitleProvider(
+    val name: String = "",
+    val configured: Boolean = false,
+    val error: String? = null,
+)
+
+@Serializable
+data class SubtitleSearchResponse(
+    val query: String = "",
+    val providers: List<SubtitleProvider> = emptyList(),
+    val results: List<SubtitleResult> = emptyList(),
+)
+
+@Serializable
+data class SubtitleSelectRequest(
+    val provider: String,
+    @SerialName("provider_id") val providerId: String = "",
+    val url: String = "",
+    val language: String = "und",
+    val release: String = "",
+)
+
+@Serializable
+data class ExplorerInfo(
+    val id: Int = 0,
+    val ok: Boolean = false,
+    val url: String = "",
+    val kind: String = "direct",
+    @SerialName("content_type") val contentType: String = "",
+    @SerialName("content_length") val contentLength: Long = 0,
+    val filename: String = "",
+    @SerialName("accepts_ranges") val acceptsRanges: Boolean = false,
+    @SerialName("requires_auth") val requiresAuth: Boolean = false,
+)
+
+@Serializable
+data class ExplorerLink(
+    val id: Int,
+    val url: String = "",
+    val title: String = "",
+    val kind: String = "",
+    val favorite: Boolean = false,
+    @SerialName("last_used_at") val lastUsedAt: String? = null,
+)
+
+@Serializable
+data class ExplorerLinksResponse(val links: List<ExplorerLink> = emptyList())
+
+@Serializable
+data class LinkRequest(val url: String, val title: String = "")
+
+@Serializable
+data class SendLinkRequest(
+    val url: String,
+    val title: String = "",
+    @SerialName("device_id") val deviceId: String,
+)
+
+@Serializable
+data class FavoriteRequest(val favorite: Boolean = true)
+
+@Serializable
+data class OkResponse(val ok: Boolean = true, val favorite: Boolean? = null)
+
+@Serializable
+private data class EmptyBody(val ok: Boolean = true)
+
 private fun absolutize(baseUrl: String, path: String?): String {
     if (path.isNullOrBlank()) return ""
     if (path.startsWith("http://") || path.startsWith("https://")) return path
@@ -281,3 +465,7 @@ fun MediaItem.absoluteBackdrop(baseUrl: String): String = absolutize(baseUrl, ba
 fun MediaItem.absoluteStream(baseUrl: String): String = absolutize(baseUrl, streamUrl)
 
 fun SubtitleTrack.absoluteUrl(baseUrl: String): String = absolutize(baseUrl, url)
+
+fun SessionMedia.absolutePoster(baseUrl: String): String = absolutize(baseUrl, posterUrl)
+
+fun SessionMedia.absoluteBackdrop(baseUrl: String): String = absolutize(baseUrl, backdropUrl)

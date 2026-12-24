@@ -151,5 +151,15 @@ FILM2MEDIA_USER_AGENT = _env(
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
+# Online subtitle providers. Keys live only on the server; the apps never see them.
+# OpenSubtitles (https://www.opensubtitles.com) and Subdl (https://subdl.com).
+OPENSUBTITLES_API_KEY = _env("NEXUS_OPENSUBTITLES_API_KEY", "")
+OPENSUBTITLES_BASE = _env("NEXUS_OPENSUBTITLES_BASE", "https://api.opensubtitles.com/api/v1").rstrip("/")
+OPENSUBTITLES_USER_AGENT = _env("NEXUS_OPENSUBTITLES_UA", "NEXUS-Cinema v1.2")
+SUBDL_API_KEY = _env("NEXUS_SUBDL_API_KEY", "")
+SUBDL_BASE = _env("NEXUS_SUBDL_BASE", "https://api.subdl.com/api/v1").rstrip("/")
+SUBDL_DOWNLOAD_BASE = _env("NEXUS_SUBDL_DOWNLOAD_BASE", "https://dl.subdl.com").rstrip("/")
+CINEMA_SUBTITLE_DIR = DATA_DIR / "cinema" / "subtitles"
+
 FFPROBE_BIN = _env("NEXUS_FFPROBE", "/usr/bin/ffprobe")
 

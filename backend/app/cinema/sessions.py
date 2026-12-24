@@ -6,7 +6,6 @@ so the phone shows the TV's actual state rather than the command it just sent.
 """
 from __future__ import annotations
 
-import datetime as dt
 import json
 import math
 import threading
@@ -16,13 +15,14 @@ from sqlalchemy import delete, select
 
 from .. import config
 from ..db import SessionLocal, now
-from .library import get_media, media_dict, record_history
+from .library import get_media, record_history
 from .models import CinemaDevice, CinemaEvent, CinemaMedia, CinemaSession
 from .notifier import notifier
 from .security import CinemaAuth, new_session_id
 
 COMMANDS = {"PLAY", "PAUSE", "RESUME", "STOP", "SEEK", "SET_VOLUME",
-            "SET_SUBTITLE", "SET_AUDIO_TRACK"}
+            "SET_SUBTITLE", "SET_AUDIO_TRACK", "SET_SPEED", "SET_ASPECT"}
+ASPECTS = ("fit", "fill", "stretch", "zoom")
 ACTIVE = ("playing", "paused")
 _lock = threading.RLock()
 
@@ -82,11 +82,25 @@ def _stop(db, row: CinemaSession, position_s: float | None = None) -> None:
         _event(db, row.user_id, row.id, row.media_id, "stop", row.position_s)
 
 
+def _next_episode_id(db, row: CinemaSession) -> int | None:
+    if row.online_url or not row.media_id:
+        return None
+    try:
+        from .library_ext import next_episode
+        media = db.get(CinemaMedia, row.media_id)
+        if media is None:
+            return None
+        nxt = next_episode(db, media)
+        return nxt.id if nxt is not None else None
+    except Exception:
+        return None
+
+
 def session_dict(db, row: CinemaSession) -> dict:
-    media = db.get(CinemaMedia, row.media_id)
+    media = db.get(CinemaMedia, row.media_id) if row.media_id else None
     duration = row.duration_s or (media.duration_s if media else 0) or 0
     progress = round(row.position_s / duration * 100, 1) if duration else 0.0
-    return {
+    payload = {
         "id": row.id,
         "media_id": row.media_id,
         "media": ({
@@ -94,7 +108,12 @@ def session_dict(db, row: CinemaSession) -> dict:
             "series_name": media.series_name, "season": media.season,
             "episode": media.episode, "duration_s": media.duration_s,
             "poster_url": f"/api/cinema/v1/media/{media.id}/poster",
+            "backdrop_url": (f"/api/cinema/v1/media/{media.id}/backdrop"
+                             if media.backdrop_path else None),
         } if media else None),
+        "online": ({"url": row.online_url, "kind": row.online_kind or "direct",
+                    "title": row.online_title or "Online stream"}
+                   if row.online_url else None),
         "device_id": row.device_id,
         "status": row.status,
         "position_s": round(row.position_s, 3),
@@ -104,43 +123,73 @@ def session_dict(db, row: CinemaSession) -> dict:
         "muted": row.muted,
         "subtitle_index": row.subtitle_index,
         "audio_index": row.audio_index,
+        "speed": row.speed or 1.0,
+        "aspect": row.aspect or "fit",
+        "next_media_id": _next_episode_id(db, row),
+        "transfer_from": row.transfer_from or None,
         "revision": row.revision,
         "created_at": row.created_at.isoformat() if row.created_at else None,
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
         "started_at": row.started_at.isoformat() if row.started_at else None,
         "ended_at": row.ended_at.isoformat() if row.ended_at else None,
     }
+    return payload
 
 
 def _broadcast(user_id: int, payload: dict, exclude_device: str | None = None) -> None:
     notifier.broadcast_user_threadsafe(user_id, payload, exclude_device)
 
 
+def _resolve_device(db, auth: CinemaAuth, device_id: str | None) -> CinemaDevice:
+    device = None
+    if device_id:
+        device = db.get(CinemaDevice, device_id)
+        if device is None or device.user_id != auth.user.id:
+            raise HTTPException(404, "Device not found")
+    elif auth.device is not None:
+        device = db.get(CinemaDevice, auth.device.id)
+    if device is None:
+        raise HTTPException(400, "A device is required")
+    if device.status != "approved":
+        raise HTTPException(403, "Device is not approved")
+    return device
+
+
 def create_session(auth: CinemaAuth, media_id: int, device_id: str | None = None,
-                   position_s: float = 0.0) -> dict:
+                   position_s: float = 0.0, online: dict | None = None) -> dict:
+    """Start or resume a session on a device.
+
+    `online` starts a session for a validated external stream link instead of a
+    library title; the device then fetches that stream directly.
+    """
     with _lock, SessionLocal() as db:
-        device = None
-        if device_id:
-            device = db.get(CinemaDevice, device_id)
-            if device is None or device.user_id != auth.user.id:
-                raise HTTPException(404, "Device not found")
-        elif auth.device is not None:
-            device = db.get(CinemaDevice, auth.device.id)
-        if device is None:
-            raise HTTPException(400, "A device is required")
-        if device.status != "approved":
-            raise HTTPException(403, "Device is not approved")
-        media = get_media(db, media_id)
-        duration = media.duration_s or 0.0
-        existing = db.scalar(select(CinemaSession).where(
+        device = _resolve_device(db, auth, device_id)
+        online_url = (online or {}).get("url") or ""
+        if online is not None and not online_url:
+            raise HTTPException(400, "An online stream URL is required")
+        media = None
+        if online_url:
+            media_id = 0
+            duration = 0.0
+        else:
+            media = get_media(db, media_id)
+            duration = media.duration_s or 0.0
+        query = select(CinemaSession).where(
             CinemaSession.device_id == device.id,
-            CinemaSession.media_id == media_id,
-            CinemaSession.status.in_(ACTIVE)))
+            CinemaSession.status.in_(ACTIVE))
+        if online_url:
+            query = query.where(CinemaSession.online_url == online_url)
+        else:
+            query = query.where(CinemaSession.media_id == media_id)
+        existing = db.scalar(query)
         resumed = False
         if existing is not None:
             row = existing
             row.status = "playing"
             row.position_s = _clamp_position(position_s, duration)
+            if online_url:
+                row.online_title = (online.get("title") or row.online_title or "")[:256]
+                row.online_kind = (online.get("kind") or row.online_kind or "direct")[:16]
             row.revision += 1
             row.updated_at = now()
             resumed = True
@@ -161,14 +210,18 @@ def create_session(auth: CinemaAuth, media_id: int, device_id: str | None = None
                 media_id=media_id, status="playing",
                 position_s=_clamp_position(position_s, duration),
                 duration_s=duration, volume=100, muted=False,
-                subtitle_index=-1, audio_index=0, revision=1,
-                started_at=now())
+                subtitle_index=-1, audio_index=0, speed=1.0, aspect="fit",
+                online_url=online_url,
+                online_kind=((online or {}).get("kind") or "")[:16],
+                online_title=((online or {}).get("title") or "")[:256],
+                revision=1, started_at=now())
             db.add(row)
             db.flush()
-        _event(db, auth.user.id, row.id, media_id, "start" if not resumed else "resume",
-               row.position_s)
-        record_history(db, auth.user.id, media_id, row.position_s, duration,
-                       started=True)
+        label = "resume" if resumed else "start"
+        _event(db, auth.user.id, row.id, media_id, label, row.position_s)
+        if media is not None:
+            record_history(db, auth.user.id, media_id, row.position_s, duration,
+                           started=True)
         db.commit()
         payload = session_dict(db, row)
         revision = row.revision
@@ -176,6 +229,49 @@ def create_session(auth: CinemaAuth, media_id: int, device_id: str | None = None
         "type": "playback_state", "session": payload, "revision": revision,
         "origin_device_id": device.id, "ts": now().isoformat()})
     return {**payload, "resumed": resumed}
+
+
+def create_online_session(auth: CinemaAuth, url: str, kind: str, title: str,
+                          device_id: str | None = None,
+                          position_s: float = 0.0) -> dict:
+    return create_session(auth, 0, device_id, position_s,
+                          online={"url": url, "kind": kind or "direct",
+                                  "title": title or "Online stream"})
+
+
+def transfer_session(auth: CinemaAuth, session_id: str,
+                     target_device_id: str) -> dict:
+    """Move an active session to another device without losing the position."""
+    with _lock, SessionLocal() as db:
+        row = db.get(CinemaSession, session_id)
+        if row is None or row.user_id != auth.user.id:
+            raise HTTPException(404, "Session not found")
+        if row.status not in ACTIVE:
+            raise HTTPException(409, "Only an active session can be transferred")
+        target = _resolve_device(db, auth, target_device_id)
+        from_device = row.device_id
+        if target.id == from_device:
+            return session_dict(db, row)
+        for other in db.scalars(select(CinemaSession).where(
+                CinemaSession.device_id == target.id,
+                CinemaSession.status.in_(ACTIVE),
+                CinemaSession.id != row.id)).all():
+            _stop(db, other, other.position_s)
+        row.device_id = target.id
+        row.status = "playing"
+        row.transfer_from = (auth.device_id or from_device or "")[:64]
+        row.revision += 1
+        row.updated_at = now()
+        _event(db, auth.user.id, row.id, row.media_id, "transfer",
+               row.position_s, f"{from_device}->{target.id}")
+        db.commit()
+        payload = session_dict(db, row)
+        revision = row.revision
+    _broadcast(auth.user.id, {
+        "type": "playback_state", "session": payload, "revision": revision,
+        "origin_device_id": auth.device_id or from_device, "transfer": True,
+        "ts": now().isoformat()})
+    return payload
 
 
 def apply_command(auth: CinemaAuth, session_id: str, command: str,
@@ -190,7 +286,7 @@ def apply_command(auth: CinemaAuth, session_id: str, command: str,
         row = db.get(CinemaSession, session_id)
         if row is None or row.user_id != auth.user.id:
             raise HTTPException(404, "Session not found")
-        media = db.get(CinemaMedia, row.media_id)
+        media = db.get(CinemaMedia, row.media_id) if row.media_id else None
         duration = row.duration_s or (media.duration_s if media else 0) or 0
         if command == "PLAY":
             if row.status == "stopped":
@@ -250,8 +346,21 @@ def apply_command(auth: CinemaAuth, session_id: str, command: str,
             if count and not (0 <= idx < count):
                 raise HTTPException(400, f"audio_index out of range (0..{count - 1})")
             row.audio_index = idx
+        elif command == "SET_SPEED":
+            try:
+                speed = round(float(payload.get("speed", row.speed or 1.0)), 2)
+            except (TypeError, ValueError):
+                raise HTTPException(400, "speed must be a number")
+            if not 0.25 <= speed <= 4.0:
+                raise HTTPException(400, "speed must be between 0.25 and 4.0")
+            row.speed = speed
+        elif command == "SET_ASPECT":
+            aspect = str(payload.get("aspect", row.aspect or "fit")).lower()
+            if aspect not in ASPECTS:
+                raise HTTPException(400, f"aspect must be one of {', '.join(ASPECTS)}")
+            row.aspect = aspect
 
-        if command in ("PLAY", "PAUSE", "RESUME", "SEEK", "STOP"):
+        if command in ("PLAY", "PAUSE", "RESUME", "SEEK", "STOP") and media is not None:
             record_history(db, auth.user.id, row.media_id, row.position_s, duration)
         row.revision += 1
         row.updated_at = now()

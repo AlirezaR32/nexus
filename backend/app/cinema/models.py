@@ -92,6 +92,9 @@ class CinemaMedia(Base):
     year: Mapped[int | None] = mapped_column(Integer, nullable=True)
     overview: Mapped[str] = mapped_column(Text, default="")
     genres: Mapped[str] = mapped_column(String(512), default="")  # |action|drama|
+    countries: Mapped[str] = mapped_column(String(256), default="")  # |us|iran|
+    director: Mapped[str] = mapped_column(String(256), default="")
+    cast_json: Mapped[str] = mapped_column(Text, default="[]")
     rating: Mapped[float | None] = mapped_column(Float, nullable=True)
     tmdb_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     imdb_id: Mapped[str] = mapped_column(String(32), default="")
@@ -151,6 +154,12 @@ class CinemaSession(Base):
     muted: Mapped[bool] = mapped_column(Boolean, default=False)
     subtitle_index: Mapped[int] = mapped_column(Integer, default=-1)
     audio_index: Mapped[int] = mapped_column(Integer, default=0)
+    speed: Mapped[float] = mapped_column(Float, default=1.0)
+    aspect: Mapped[str] = mapped_column(String(16), default="fit")
+    online_url: Mapped[str] = mapped_column(Text, default="")
+    online_kind: Mapped[str] = mapped_column(String(16), default="")  # hls|direct|dash
+    online_title: Mapped[str] = mapped_column(String(256), default="")
+    transfer_from: Mapped[str] = mapped_column(String(64), default="")
     revision: Mapped[int] = mapped_column(Integer, default=1)
     created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=_ts)
     updated_at: Mapped[dt.datetime] = mapped_column(DateTime, default=_ts)
@@ -172,6 +181,45 @@ class CinemaHistory(Base):
     completed: Mapped[bool] = mapped_column(Boolean, default=False)
     play_count: Mapped[int] = mapped_column(Integer, default=0)
     updated_at: Mapped[dt.datetime] = mapped_column(DateTime, default=_ts, index=True)
+
+
+class CinemaFavorite(Base):
+    """Per-user favorite titles."""
+    __tablename__ = "cinema_favorites"
+    __table_args__ = (UniqueConstraint("user_id", "media_id",
+                                       name="uq_cinema_favorite"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    media_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=_ts)
+
+
+class CinemaMediaSubtitle(Base):
+    """Subtitle downloaded from an online provider and attached to a title."""
+    __tablename__ = "cinema_media_subtitles"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    media_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    provider: Mapped[str] = mapped_column(String(32), default="")
+    provider_id: Mapped[str] = mapped_column(String(128), default="")
+    language: Mapped[str] = mapped_column(String(16), default="und")
+    label: Mapped[str] = mapped_column(String(200), default="")
+    release: Mapped[str] = mapped_column(String(256), default="")
+    file_name: Mapped[str] = mapped_column(String(256), default="")
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=_ts)
+
+
+class CinemaOnlineLink(Base):
+    """Recent online stream links entered by a user (explorer)."""
+    __tablename__ = "cinema_online_links"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    title: Mapped[str] = mapped_column(String(256), default="")
+    kind: Mapped[str] = mapped_column(String(16), default="")  # hls|direct|dash
+    content_type: Mapped[str] = mapped_column(String(128), default="")
+    favorite: Mapped[bool] = mapped_column(Boolean, default=False)
+    last_used_at: Mapped[dt.datetime] = mapped_column(DateTime, default=_ts)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=_ts)
 
 
 class CinemaEvent(Base):

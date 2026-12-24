@@ -10,9 +10,12 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import io.nexus.cinema.core.MediaItem
 import io.nexus.cinema.core.PrefsTokenStore
+import io.nexus.cinema.core.SessionState
+import io.nexus.cinema.core.WsEvent
 import io.nexus.cinema.tv.ui.TvAuthScreen
 import io.nexus.cinema.tv.ui.TvDetailScreen
 import io.nexus.cinema.tv.ui.TvLibraryScreen
+import io.nexus.cinema.tv.ui.TvOnlinePlay
 import io.nexus.cinema.tv.ui.TvPairingScreen
 import io.nexus.cinema.tv.ui.TvPlayerScreen
 import io.nexus.cinema.tv.ui.TvServerSetupScreen
@@ -24,7 +27,11 @@ sealed class TvScreen {
     data class Pairing(val deviceId: String, val code: String?) : TvScreen()
     data object Library : TvScreen()
     data class Detail(val item: MediaItem) : TvScreen()
-    data class Player(val item: MediaItem) : TvScreen()
+    data class Player(
+        val item: MediaItem?,
+        val online: TvOnlinePlay? = null,
+        val hint: SessionState? = null,
+    ) : TvScreen()
 }
 
 @Composable
@@ -57,6 +64,35 @@ fun TvRoot(store: PrefsTokenStore, onChange: () -> Unit) {
         }
     }
 
+    // Receive playback sessions started by the phone or another device:
+    // a transferred film opens the player on this TV without touching the phone stream.
+    LaunchedEffect(token) {
+        if (token.isBlank()) return@LaunchedEffect
+        runtime.ws.events.collect { event ->
+            if (event !is WsEvent.Playback) return@collect
+            val session = event.session
+            val self = store.deviceId
+            if (session.deviceId != self) return@collect
+            if (session.status != "playing" && session.status != "paused") return@collect
+            val fromOther = event.originDeviceId != null && event.originDeviceId != self
+            if (!fromOther) return@collect
+            val alreadyHere = (screen as? TvScreen.Player)?.hint?.id == session.id && session.revision <= ((screen as? TvScreen.Player)?.hint?.revision ?: 0L)
+            if (alreadyHere) return@collect
+            if (session.online != null && session.online.url.isNotBlank()) {
+                screen = TvScreen.Player(
+                    item = null,
+                    online = TvOnlinePlay(session.online.url, session.online.kind, session.online.title),
+                    hint = session,
+                )
+            } else if (session.mediaId > 0) {
+                val item = runCatching { runtime.api.media(session.mediaId) }.getOrNull()
+                if (item != null) {
+                    screen = TvScreen.Player(item = item, hint = session)
+                }
+            }
+        }
+    }
+
     fun logout() {
         scope.launch {
             runCatching { runtime.api.logout() }
@@ -69,7 +105,7 @@ fun TvRoot(store: PrefsTokenStore, onChange: () -> Unit) {
     BackHandler(enabled = screen !is TvScreen.Server && screen !is TvScreen.Auth) {
         screen = when (val s = screen) {
             is TvScreen.Detail -> TvScreen.Library
-            is TvScreen.Player -> TvScreen.Detail(s.item)
+            is TvScreen.Player -> if (s.item != null) TvScreen.Detail(s.item) else TvScreen.Library
             is TvScreen.Pairing -> TvScreen.Auth
             else -> TvScreen.Library
         }
@@ -113,12 +149,19 @@ fun TvRoot(store: PrefsTokenStore, onChange: () -> Unit) {
             runtime = runtime,
             item = s.item,
             onBack = { screen = TvScreen.Library },
-            onPlay = { screen = TvScreen.Player(it) },
+            onPlay = { screen = TvScreen.Player(item = it) },
+            onOpenItem = { screen = TvScreen.Detail(it) },
         )
         is TvScreen.Player -> TvPlayerScreen(
             runtime = runtime,
             item = s.item,
-            onExit = { screen = TvScreen.Detail(s.item) },
+            online = s.online,
+            hint = s.hint,
+            key = s.hint?.id ?: "player-${s.item?.id ?: s.online?.url?.hashCode() ?: 0}",
+            onExit = {
+                screen = if (s.item != null) TvScreen.Detail(s.item) else TvScreen.Library
+            },
+            onNext = { screen = TvScreen.Player(item = it) },
         )
     }
 }

@@ -1,0 +1,56 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local environment and data
+.env
+.env.*
+!.env.example
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+nexus.db
+session.secret
+secrets.key
+
+# Frontend
+frontend/source/node_modules/
+frontend/source/dist/
+frontend/source/.vite/
+
+# Android / Gradle
+android/local.properties
+android/.gradle/
+android/**/build/
+android/**/.gradle/
+android/captures/
+android/**/*.apk
+android/**/*.aab
+android/**/*.ap_
+android/**/*.dex
+android/**/*.class
+*.iml
+.gradle/
+local.properties
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp
+*.log
+
+# Test and coverage artifacts
+htmlcov/
+.coverage
+coverage.xml
+junit*.xml

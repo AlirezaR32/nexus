@@ -9,6 +9,7 @@ Cinema tokens are accepted only here. The admin management API lives in
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
 import secrets
 from typing import Any
@@ -21,9 +22,9 @@ from sqlalchemy import delete, func, select
 from .. import config, security
 from ..db import SessionLocal, now
 from ..models import AuditLog
-from . import library, sessions
-from .models import (CinemaDevice, CinemaHistory, CinemaPairCode,
-                     CinemaSession, CinemaToken, CinemaUser)
+from . import explorer, library, library_ext, sessions, subtitles
+from .models import (CinemaDevice, CinemaHistory, CinemaOnlineLink,
+                     CinemaPairCode, CinemaSession, CinemaToken, CinemaUser)
 from .notifier import notifier
 from .security import (CinemaAuth, approved_device, clear_failures,
                        current_cinema, hash_password, issue_pair, login_allowed,
@@ -407,6 +408,20 @@ class CommandIn(BaseModel):
     muted: bool | None = None
     subtitle_index: int | None = Field(default=None, ge=-1, le=64)
     audio_index: int | None = Field(default=None, ge=0, le=64)
+    speed: float | None = Field(default=None, ge=0.25, le=4.0)
+    aspect: str | None = Field(default=None, max_length=16)
+
+
+class OnlineSessionIn(BaseModel):
+    url: str = Field(min_length=8, max_length=2048)
+    kind: str = Field(default="direct", max_length=16)
+    title: str = Field(default="", max_length=256)
+    device_id: str | None = Field(default=None, max_length=64)
+    position_s: float = Field(default=0, ge=0, le=86400 * 7)
+
+
+class TransferIn(BaseModel):
+    device_id: str = Field(min_length=4, max_length=64)
 
 
 @router.post("/sessions")
@@ -432,6 +447,26 @@ def command_session(session_id: str, body: CommandIn,
     payload = {k: v for k, v in body.model_dump().items() if v is not None}
     return sessions.apply_command(auth, session_id, body.command, payload,
                                   origin_device_id=auth.device_id)
+
+
+@router.post("/sessions/online")
+def online_session(body: OnlineSessionIn,
+                   auth: CinemaAuth = Depends(approved_device)):
+    """Validate an external stream link and start it on a device."""
+    info = explorer.check(body.url)
+    title = body.title.strip() or info.get("filename") or "Online stream"
+    with SessionLocal() as db:
+        explorer.remember(db, auth.user.id, info["url"], title,
+                          info["kind"], info["content_type"])
+    return sessions.create_online_session(auth, info["url"], info["kind"], title,
+                                          body.device_id, body.position_s)
+
+
+@router.post("/sessions/{session_id}/transfer")
+def transfer_session(session_id: str, body: TransferIn,
+                     auth: CinemaAuth = Depends(current_cinema)):
+    """Move an active playback session to another device (one-tap Play on TV)."""
+    return sessions.transfer_session(auth, session_id, body.device_id)
 
 
 @router.post("/sessions/{session_id}/stop")
@@ -465,6 +500,10 @@ def list_media(q: str = Query("", max_length=200),
                year: int | None = Query(None, ge=1900, le=2100),
                kind: str = Query("", pattern="^(movie|episode)?$"),
                collection: str = Query("", max_length=140),
+               country: str = Query("", max_length=64),
+               director: str = Query("", max_length=120),
+               actor: str = Query("", max_length=120),
+               favorite: bool = Query(False),
                sort: str = Query("title", max_length=24),
                order: str = Query("", pattern="^(asc|desc)?$"),
                limit: int = Query(60, ge=1, le=500),
@@ -476,14 +515,33 @@ def list_media(q: str = Query("", max_length=200),
             library.start_scan()
         rows, total = library.query_library(
             db, q=q, genre=genre, year=year, kind=kind, collection=collection,
-            sort=sort, order=order, limit=limit, offset=offset)
+            sort=sort, order=order, limit=limit, offset=offset,
+            country=country, director=director, actor=actor,
+            favorite=favorite, user_id=auth.user.id)
+        items = [library_ext.media_dict(r) for r in rows]
+        library_ext.attach_extras(db, items, user_id=auth.user.id)
         return {
-            "items": [library.media_dict(r) for r in rows],
+            "items": items,
             "total": total, "limit": limit, "offset": offset,
             "facets": library.facets(db, include_hidden=False),
-            "scan": library.scan_status(),
             "collections": library.list_collections(db),
+            "scan": library.scan_status(),
         }
+
+
+@router.get("/home")
+def home_feed(auth: CinemaAuth = Depends(current_cinema)):
+    """Home rows (continue watching, recent, trending, recommended, ...)."""
+    with SessionLocal() as db:
+        feed = library_ext.home_feed(db, auth.user.id)
+        for section in feed["sections"]:
+            if section["id"] == "genres":
+                for group in section["items"]:
+                    library_ext.attach_extras(db, group["items"], user_id=auth.user.id)
+            else:
+                library_ext.attach_extras(db, section["items"], user_id=auth.user.id)
+        feed["facets"] = library.facets(db, include_hidden=False)
+        return feed
 
 
 @router.get("/collections")
@@ -496,13 +554,47 @@ def collections(auth: CinemaAuth = Depends(current_cinema)):
 def media_detail(media_id: int, auth: CinemaAuth = Depends(current_cinema)):
     with SessionLocal() as db:
         row = library.get_media(db, media_id)
-        item = library.media_dict(row)
+        item = library_ext.media_payload(db, row, user_id=auth.user.id)
         hist = db.scalar(select(CinemaHistory).where(
             CinemaHistory.user_id == auth.user.id,
             CinemaHistory.media_id == media_id))
         item["resume_position_s"] = hist.position_s if hist else 0.0
         item["completed"] = bool(hist.completed) if hist else False
+        rel = library_ext.related_for(db, row)
+        seasons = []
+        for group in rel.get("seasons") or []:
+            eps = [library_ext.media_dict(e) for e in group["episodes"]]
+            library_ext.attach_extras(db, eps, user_id=auth.user.id)
+            seasons.append({"season": group["season"], "episodes": eps})
+        item["seasons"] = seasons
+        nxt = rel.get("next_episode")
+        item["next_episode"] = (library_ext.media_dict(nxt) if nxt is not None else None)
+        similar = [library_ext.media_dict(r) for r in rel.get("similar") or []]
+        library_ext.attach_extras(db, similar, user_id=auth.user.id)
+        item["similar"] = similar
         return item
+
+
+class FavoriteIn(BaseModel):
+    favorite: bool = True
+
+
+@router.post("/media/{media_id}/favorite")
+def add_favorite(media_id: int, body: FavoriteIn | None = None,
+                 auth: CinemaAuth = Depends(current_cinema)):
+    with SessionLocal() as db:
+        library.get_media(db, media_id)
+        value = True if body is None else bool(body.favorite)
+        library_ext.set_favorite(db, auth.user.id, media_id, value)
+        return {"ok": True, "media_id": media_id, "favorite": value}
+
+
+@router.delete("/media/{media_id}/favorite")
+def remove_favorite(media_id: int, auth: CinemaAuth = Depends(current_cinema)):
+    with SessionLocal() as db:
+        library.get_media(db, media_id)
+        library_ext.set_favorite(db, auth.user.id, media_id, False)
+        return {"ok": True, "media_id": media_id, "favorite": False}
 
 
 @router.get("/media/{media_id}/poster")
@@ -537,10 +629,23 @@ def media_stream_head(media_id: int, request: Request,
 
 @router.get("/media/{media_id}/subtitles/{index}")
 def media_subtitle(media_id: int, index: int,
+                   delay_ms: int = Query(0, ge=-3_600_000, le=3_600_000),
                    auth: CinemaAuth = Depends(approved_device)):
     with SessionLocal() as db:
         row = library.get_media(db, media_id)
-        return subtitle_response(row, index)
+        try:
+            file_subs = json.loads(row.subtitles_json or "[]")
+        except ValueError:
+            file_subs = []
+        if 0 <= index < len(file_subs):
+            return subtitle_response(row, index)
+        ext = subtitles.external_rows(db, media_id)
+        j = index - len(file_subs)
+        if not (0 <= j < len(ext)):
+            raise HTTPException(404, "Subtitle track not found")
+        text, media_type = subtitles.serve_external(ext[j], delay_ms)
+        return Response(content=text, media_type=media_type, headers={
+            "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
 
 @router.get("/media/{media_id}/remux")
@@ -549,3 +654,110 @@ async def media_remux(media_id: int, start: float = Query(0, ge=0, le=86400),
     with SessionLocal() as db:
         row = library.get_media(db, media_id)
         return await remux_response(row, start)
+
+
+# --------------------------------------------------------------------------
+# online subtitles
+# --------------------------------------------------------------------------
+@router.get("/subtitles/search")
+def subtitle_search(media_id: int | None = Query(None, ge=1),
+                    q: str = Query("", max_length=160),
+                    year: int | None = Query(None, ge=1900, le=2100),
+                    imdb_id: str = Query("", max_length=32),
+                    languages: str = Query("fa,en", max_length=64),
+                    limit: int = Query(30, ge=1, le=50),
+                    auth: CinemaAuth = Depends(current_cinema)):
+    with SessionLocal() as db:
+        media = library.get_media(db, media_id) if media_id else None
+        return subtitles.search(media, q, year, imdb_id, languages, limit)
+
+
+class SubtitleSelectIn(BaseModel):
+    provider: str = Field(min_length=2, max_length=32)
+    provider_id: str = Field(default="", max_length=128)
+    url: str = Field(default="", max_length=512)
+    language: str = Field(default="und", max_length=16)
+    release: str = Field(default="", max_length=256)
+
+
+@router.post("/media/{media_id}/subtitles/select")
+def select_subtitle(media_id: int, body: SubtitleSelectIn,
+                    auth: CinemaAuth = Depends(current_cinema)):
+    """Download a provider subtitle, store it for this title and return the item."""
+    with SessionLocal() as db:
+        row = library.get_media(db, media_id)
+        subtitles.store_selected(db, row, body.provider, body.provider_id,
+                                 body.url, body.language, body.release)
+        fresh = library.get_media(db, media_id)
+        return library_ext.media_payload(db, fresh, user_id=auth.user.id)
+
+
+# --------------------------------------------------------------------------
+# online explorer (validated direct / HLS links)
+# --------------------------------------------------------------------------
+class LinkIn(BaseModel):
+    url: str = Field(min_length=8, max_length=2048)
+    title: str = Field(default="", max_length=256)
+
+
+class SendLinkIn(LinkIn):
+    device_id: str = Field(min_length=4, max_length=64)
+
+
+@router.post("/explorer/check")
+def explorer_check(body: LinkIn, auth: CinemaAuth = Depends(current_cinema)):
+    info = explorer.check(body.url)
+    with SessionLocal() as db:
+        link = explorer.remember(db, auth.user.id, info["url"],
+                                 body.title.strip() or info.get("filename") or "",
+                                 info["kind"], info["content_type"])
+        info["id"] = link.id
+    return info
+
+
+@router.get("/explorer/links")
+def explorer_links(limit: int = Query(50, ge=1, le=100),
+                   auth: CinemaAuth = Depends(current_cinema)):
+    with SessionLocal() as db:
+        rows = db.scalars(select(CinemaOnlineLink).where(
+            CinemaOnlineLink.user_id == auth.user.id).order_by(
+            CinemaOnlineLink.favorite.desc(),
+            CinemaOnlineLink.last_used_at.desc()).limit(limit)).all()
+        return {"links": [explorer.link_dict(r) for r in rows]}
+
+
+@router.post("/explorer/links/{link_id}/favorite")
+def explorer_favorite(link_id: int, body: FavoriteIn,
+                      auth: CinemaAuth = Depends(current_cinema)):
+    with SessionLocal() as db:
+        row = db.get(CinemaOnlineLink, link_id)
+        if row is None or row.user_id != auth.user.id:
+            raise HTTPException(404, "Link not found")
+        row.favorite = bool(body.favorite)
+        db.commit()
+        return {"ok": True, "favorite": row.favorite}
+
+
+@router.delete("/explorer/links/{link_id}")
+def explorer_delete(link_id: int, auth: CinemaAuth = Depends(current_cinema)):
+    with SessionLocal() as db:
+        row = db.get(CinemaOnlineLink, link_id)
+        if row is None or row.user_id != auth.user.id:
+            raise HTTPException(404, "Link not found")
+        db.delete(row)
+        db.commit()
+    return {"ok": True}
+
+
+@router.post("/explorer/send")
+def explorer_send(body: SendLinkIn,
+                  auth: CinemaAuth = Depends(approved_device)):
+    """Validate an online link and start it on the chosen TV. The TV fetches
+    the stream directly; only the URL is sent, never cookies or tokens."""
+    info = explorer.check(body.url)
+    title = body.title.strip() or info.get("filename") or "Online stream"
+    with SessionLocal() as db:
+        explorer.remember(db, auth.user.id, info["url"], title,
+                          info["kind"], info["content_type"])
+    return sessions.create_online_session(auth, info["url"], info["kind"], title,
+                                          body.device_id)

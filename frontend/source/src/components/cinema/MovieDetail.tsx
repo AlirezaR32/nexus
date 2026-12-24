@@ -14,22 +14,25 @@ export default function MovieDetail({
   onClose,
   onPlay,
   onMetadata,
+  onArtwork,
   onToggleHidden,
   onForget,
   busy,
   tmdbAvailable,
   canManage,
 }: {
-  item: MediaItem;
+  item: MediaItem | null;
   onClose: () => void;
   onPlay: (mode: "direct" | "remux") => void;
   onMetadata: () => void;
+  onArtwork?: () => void;
   onToggleHidden: (hidden: boolean) => void;
   onForget: () => void;
   busy: boolean;
   tmdbAvailable: boolean;
   canManage: boolean;
 }) {
+  if (!item) return null;
   const backdrop = item.backdrop_url || item.poster_url;
   return (
     <Modal open onClose={onClose} title={titleFor(item)} wide>
@@ -170,6 +173,10 @@ export default function MovieDetail({
           </Button>
           {canManage && (
             <>
+              <Button onClick={() => onArtwork?.()} disabled={busy}
+                title="Choose an online poster or backdrop from TMDB">
+                <Icon name="refresh" size={12} /> Artwork
+              </Button>
               <Button onClick={() => onToggleHidden(!item.hidden)}>
                 <Icon name="eye" size={12} /> {item.hidden ? "Unhide" : "Hide"}
               </Button>

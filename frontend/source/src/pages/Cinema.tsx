@@ -27,6 +27,8 @@ import {
 } from "../lib/cinemaTypes";
 
 type Tab = "library" | "online" | "devices";
+type ArtworkCandidate = { path: string; url: string; language?: string | null };
+type ArtworkCandidates = { posters: ArtworkCandidate[]; backdrops: ArtworkCandidate[] };
 type Sort = "title" | "added" | "year" | "rating" | "size";
 
 const PAGE = 48;
@@ -49,6 +51,7 @@ export default function Cinema({ role }: { role?: string } = {}) {
   const [error, setError] = useState<string | null>(null);
 
   const [selected, setSelected] = useState<MediaItem | null>(null);
+  const [artwork, setArtwork] = useState<ArtworkCandidates | null>(null);
   const [playing, setPlaying] = useState<{ item: MediaItem; mode: "direct" | "remux" } | null>(null);
   const [busy, setBusy] = useState(false);
   const [scanBusy, setScanBusy] = useState(false);
@@ -153,6 +156,34 @@ export default function Cinema({ role }: { role?: string } = {}) {
         d ? { ...d, items: d.items.map((i) => (i.id === item.id ? item : i)) } : d
       );
       toast.push("Metadata updated from TMDB", "ok");
+    } catch (e: any) {
+      toast.push(e.message, "danger");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openArtwork = async () => {
+    if (!selected) return;
+    setBusy(true);
+    try {
+      const r = await api.get<ArtworkCandidates>(`/api/cinema/v1/admin/media/${selected.id}/artwork`);
+      setArtwork(r);
+    } catch (e: any) {
+      toast.push(e.message, "danger");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const chooseArtwork = async (payload: { poster_path?: string; backdrop_path?: string }) => {
+    if (!selected) return;
+    setBusy(true);
+    try {
+      await api.post(`/api/cinema/v1/admin/media/${selected.id}/artwork`, payload);
+      await refreshItem(selected.id);
+      setArtwork(null);
+      toast.push(payload.poster_path ? "Poster updated" : "Backdrop updated", "ok");
     } catch (e: any) {
       toast.push(e.message, "danger");
     } finally {
@@ -432,12 +463,47 @@ export default function Cinema({ role }: { role?: string } = {}) {
         onClose={() => setSelected(null)}
         onPlay={(mode) => selected && setPlaying({ item: selected, mode })}
         onMetadata={fetchMetadata}
+        onArtwork={openArtwork}
         onToggleHidden={toggleHidden}
         onForget={forget}
         busy={busy}
         tmdbAvailable={!!stats?.tmdb}
         canManage={canManage}
       />
+
+      <Modal open={!!artwork} onClose={() => setArtwork(null)} title="Choose artwork" wide>
+        {artwork && (
+          <div className="space-y-4">
+            <p className="text-2xs text-slate-500">
+              Online images from TMDB. Pick one to download it and use it as this title's artwork.
+            </p>
+            <div>
+              <div className="label mb-2">Posters</div>
+              <div className="grid grid-cols-4 gap-2 sm:grid-cols-6">
+                {artwork.posters.map((p) => (
+                  <button key={p.path} disabled={busy} onClick={() => chooseArtwork({ poster_path: p.path })}
+                    className="overflow-hidden rounded-lg border border-white/[0.08] transition hover:border-accent disabled:opacity-50">
+                    <img src={p.url} alt="" loading="lazy" className="aspect-[2/3] w-full object-cover" />
+                  </button>
+                ))}
+                {artwork.posters.length === 0 && <span className="text-2xs text-slate-500">No posters found.</span>}
+              </div>
+            </div>
+            <div>
+              <div className="label mb-2">Backdrops</div>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                {artwork.backdrops.map((p) => (
+                  <button key={p.path} disabled={busy} onClick={() => chooseArtwork({ backdrop_path: p.path })}
+                    className="overflow-hidden rounded-lg border border-white/[0.08] transition hover:border-accent disabled:opacity-50">
+                    <img src={p.url} alt="" loading="lazy" className="aspect-video w-full object-cover" />
+                  </button>
+                ))}
+                {artwork.backdrops.length === 0 && <span className="text-2xs text-slate-500">No backdrops found.</span>}
+              </div>
+            </div>
+          </div>
+        )}
+      </Modal>
 
       <Modal open={!!playing} onClose={() => setPlaying(null)} title={playing ? titleFor(playing.item) : "Player"} wide>
         {playing && (

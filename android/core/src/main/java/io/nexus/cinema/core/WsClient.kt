@@ -82,6 +82,8 @@ class WsClient(
         muted: Boolean? = null,
         subtitleIndex: Int? = null,
         audioIndex: Int? = null,
+        speed: Double? = null,
+        aspect: String? = null,
     ): Boolean {
         val payload = buildJsonObject {
             put("type", "command")
@@ -92,6 +94,8 @@ class WsClient(
             muted?.let { put("muted", it) }
             subtitleIndex?.let { put("subtitle_index", it) }
             audioIndex?.let { put("audio_index", it) }
+            speed?.let { put("speed", it) }
+            aspect?.let { put("aspect", it) }
             put("request_id", "r${System.nanoTime()}")
         }
         return socket?.send(payload.toString()) ?: false

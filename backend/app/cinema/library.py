@@ -29,8 +29,8 @@ from sqlalchemy import func, or_, select
 from .. import config
 from ..db import SessionLocal, now
 from ..models import Setting
-from .models import (CinemaCollection, CinemaCollectionItem, CinemaHistory,
-                     CinemaMedia)
+from .models import (CinemaCollection, CinemaCollectionItem, CinemaFavorite,
+                     CinemaHistory, CinemaMedia, CinemaMediaSubtitle)
 
 VIDEO_EXTS = {".mp4", ".m4v", ".mkv", ".avi", ".mov", ".webm", ".mpg", ".mpeg",
               ".flv", ".wmv", ".ogv", ".3gp", ".ts", ".m2ts"}
@@ -357,17 +357,17 @@ def probe(path: str) -> dict:
                  "subtitles": [], "audio_tracks": []}
     ff = _ffprobe_bin()
     if not ff:
-        return out
+        return _append_sidecars(path, out)
     try:
         proc = subprocess.run(
             [ff, "-v", "error", "-print_format", "json",
              "-show_format", "-show_streams", path],
             capture_output=True, timeout=20, check=False)
         if proc.returncode != 0:
-            return out
+            return _append_sidecars(path, out)
         data = json.loads(proc.stdout.decode("utf-8", "replace") or "{}")
     except (OSError, subprocess.SubprocessError, ValueError):
-        return out
+        return _append_sidecars(path, out)
     fmt = data.get("format") or {}
     try:
         out["duration_s"] = round(float(fmt.get("duration")), 3)
@@ -406,6 +406,12 @@ def probe(path: str) -> dict:
                 "embedded": True,
             })
             sub_i += 1
+    return _append_sidecars(path, out)
+
+
+def _append_sidecars(path: str, out: dict) -> dict:
+    """Sidecar subtitle files live next to the video and do not need ffprobe."""
+    sub_i = sum(1 for s in out.get("subtitles") or [] if s.get("embedded"))
     for sidecar in _sidecar_subtitles(path):
         sidecar["index"] = sub_i
         out["subtitles"].append(sidecar)
@@ -553,10 +559,20 @@ SORTS = {
 }
 
 
+def _pipe_values(raw: str) -> list[str]:
+    return [v.strip() for v in (raw or "").split("|") if v.strip()]
+
+
+def _pipe_match(column, value: str):
+    return column.like(f"%|{value.strip().lower()}|%")
+
+
 def query_library(db, q: str = "", genre: str = "", year: int | None = None,
                   kind: str = "", collection: str = "", sort: str = "title",
                   order: str = "", limit: int = 60, offset: int = 0,
                   include_hidden: bool = False, include_missing: bool = False,
+                  country: str = "", director: str = "", actor: str = "",
+                  favorite: bool = False, user_id: int | None = None,
                   ) -> tuple[list[CinemaMedia], int]:
     stmt = select(CinemaMedia)
     if not include_hidden:
@@ -569,9 +585,19 @@ def query_library(db, q: str = "", genre: str = "", year: int | None = None,
             func.lower(CinemaMedia.title).like(needle),
             func.lower(CinemaMedia.series_name).like(needle),
             func.lower(CinemaMedia.overview).like(needle),
+            func.lower(CinemaMedia.director).like(needle),
+            func.lower(CinemaMedia.cast_json).like(needle),
         ))
     if genre:
-        stmt = stmt.where(CinemaMedia.genres.like(f"%|{genre.lower()}|%"))
+        stmt = stmt.where(_pipe_match(CinemaMedia.genres, genre))
+    if country:
+        stmt = stmt.where(_pipe_match(CinemaMedia.countries, country))
+    if director:
+        stmt = stmt.where(func.lower(CinemaMedia.director).like(
+            f"%{director.strip().lower()}%"))
+    if actor:
+        stmt = stmt.where(func.lower(CinemaMedia.cast_json).like(
+            f"%{actor.strip().lower()}%"))
     if year:
         stmt = stmt.where(CinemaMedia.year == int(year))
     if kind in ("movie", "episode"):
@@ -582,7 +608,19 @@ def query_library(db, q: str = "", genre: str = "", year: int | None = None,
                 CinemaCollection,
                 CinemaCollectionItem.collection_id == CinemaCollection.id
             ).where(CinemaCollection.slug == collection)))
-    col, default_dir = SORTS.get(sort, SORTS["title"])
+    if favorite and user_id is not None:
+        stmt = stmt.where(CinemaMedia.id.in_(
+            select(CinemaFavorite.media_id).where(
+                CinemaFavorite.user_id == user_id)))
+    if sort == "watched":
+        plays = func.coalesce(func.sum(CinemaHistory.play_count), 0).label("plays")
+        watched = (select(CinemaHistory.media_id.label("media_id"), plays)
+                   .group_by(CinemaHistory.media_id).subquery())
+        stmt = stmt.outerjoin(watched, watched.c.media_id == CinemaMedia.id)
+        col = watched.c.plays
+        default_dir = "desc"
+    else:
+        col, default_dir = SORTS.get(sort, SORTS["title"])
     direction = (order or default_dir).lower()
     col = col.asc() if direction == "asc" else col.desc()
     stmt = stmt.order_by(col, CinemaMedia.id.asc())
@@ -592,21 +630,54 @@ def query_library(db, q: str = "", genre: str = "", year: int | None = None,
 
 
 def facets(db, include_hidden: bool = True) -> dict:
-    base = select(CinemaMedia.genres, CinemaMedia.year)
+    base = select(CinemaMedia.kind, CinemaMedia.genres, CinemaMedia.year,
+                  CinemaMedia.countries, CinemaMedia.director,
+                  CinemaMedia.cast_json, CinemaMedia.series_name)
     if not include_hidden:
         base = base.where(CinemaMedia.hidden.is_(False))
     rows = db.execute(base).all()
     genres: dict[str, int] = {}
     years: dict[int, int] = {}
-    for genres_raw, year in rows:
-        for g in (genres_raw or "").split("|"):
-            g = g.strip()
-            if g:
-                genres[g] = genres.get(g, 0) + 1
+    countries: dict[str, int] = {}
+    directors: dict[str, int] = {}
+    actors: dict[str, int] = {}
+    movies = 0
+    episodes = 0
+    series: set[str] = set()
+    for kind, genres_raw, year, countries_raw, director, cast_raw, series_name in rows:
+        if kind == "movie":
+            movies += 1
+        else:
+            episodes += 1
+            if series_name:
+                series.add(series_name.lower())
+        for g in _pipe_values(genres_raw):
+            key = g.lower()
+            genres[key] = genres.get(key, 0) + 1
         if year:
             years[year] = years.get(year, 0) + 1
+        for c in _pipe_values(countries_raw):
+            key = c.lower()
+            countries[key] = countries.get(key, 0) + 1
+        if director:
+            name = director.strip()
+            directors[name] = directors.get(name, 0) + 1
+        try:
+            cast = json.loads(cast_raw or "[]")
+        except ValueError:
+            cast = []
+        for person in cast if isinstance(cast, list) else []:
+            name = (person.get("name") if isinstance(person, dict) else str(person)) or ""
+            name = name.strip()
+            if name:
+                actors[name] = actors.get(name, 0) + 1
     return {"genres": sorted(genres.items()),
-            "years": sorted(years.items(), reverse=True)}
+            "years": sorted(years.items(), reverse=True),
+            "countries": sorted(countries.items(), key=lambda kv: (-kv[1], kv[0])),
+            "directors": sorted(directors.items(), key=lambda kv: (-kv[1], kv[0]))[:200],
+            "actors": sorted(actors.items(), key=lambda kv: (-kv[1], kv[0]))[:200],
+            "counts": {"movie": movies, "episode": episodes,
+                       "series": len(series), "total": len(rows)}}
 
 
 def get_media(db, media_id: int, include_hidden: bool = False) -> CinemaMedia:
@@ -871,7 +942,7 @@ def enrich_media(db, media_id: int) -> CinemaMedia:
     if not results:
         raise HTTPException(404, "No TMDB match")
     best = results[0]
-    detail = _tmdb_get(f"/movie/{best['id']}")
+    detail = _tmdb_get(f"/movie/{best['id']}", {"append_to_response": "credits"})
     row.title = detail.get("title") or row.title
     row.sort_title = _sort_key(row.title)
     row.overview = (detail.get("overview") or "")[:4000]
@@ -881,6 +952,16 @@ def enrich_media(db, media_id: int) -> CinemaMedia:
     row.imdb_id = detail.get("imdb_id") or ""
     genres = [g.get("name", "") for g in detail.get("genres") or []]
     row.genres = "|" + "|".join(g.lower() for g in genres if g) + "|" if genres else ""
+    countries = [c.get("name", "") for c in detail.get("production_countries") or []]
+    countries = [c for c in countries if c]
+    row.countries = ("|" + "|".join(c.lower() for c in countries) + "|") if countries else ""
+    credits = detail.get("credits") or {}
+    directors = [c.get("name", "") for c in credits.get("crew") or []
+                 if (c.get("job") or "") == "Director" and c.get("name")]
+    row.director = ", ".join(dict.fromkeys(directors))[:256]
+    cast = [{"name": c.get("name", ""), "role": c.get("character", "") or ""}
+            for c in (credits.get("cast") or [])[:16] if c.get("name")]
+    row.cast_json = json.dumps(cast, ensure_ascii=False)
     if detail.get("runtime"):
         row.duration_s = float(detail["runtime"] * 60)
     poster = detail.get("poster_path")

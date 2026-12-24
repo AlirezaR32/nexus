@@ -75,6 +75,7 @@ class CinemaApi(
     suspend fun library(
         query: String = "",
         genre: String = "",
+        kind: String = "",
         year: Int? = null,
         sort: String = "title",
         limit: Int = 60,
@@ -83,6 +84,7 @@ class CinemaApi(
         config.libraryUrl + buildQuery(
             "q" to query,
             "genre" to genre,
+            "kind" to kind,
             "year" to year?.toString(),
             "sort" to sort,
             "limit" to limit.toString(),

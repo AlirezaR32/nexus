@@ -2,8 +2,15 @@ package io.nexus.cinema.mobile.ui
 
 import io.nexus.cinema.core.absoluteStream
 import io.nexus.cinema.core.absoluteUrl
+import android.app.Activity
+import android.content.Context
+import android.content.pm.ActivityInfo
 import android.view.ViewGroup
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -12,7 +19,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -22,7 +28,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -35,15 +40,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.media3.common.MediaItem as PlayerMediaItem
 import androidx.media3.common.MimeTypes
-import androidx.media3.common.TrackSelectionOverride
-import androidx.media3.common.Tracks
-import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.ui.PlayerView
 import io.nexus.cinema.core.CommandRequest
@@ -53,16 +59,16 @@ import io.nexus.cinema.core.NexusAccent
 import io.nexus.cinema.core.NexusMuted
 import io.nexus.cinema.core.NexusText
 import io.nexus.cinema.mobile.CinemaRuntime
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class PlayerViewModel(
     private val runtime: CinemaRuntime,
     val item: MediaItem,
-    appContext: android.content.Context,
+    appContext: Context,
 ) : ViewModel() {
-    private val context: android.content.Context = appContext
+    private val context: Context = appContext
     val trackSelector = DefaultTrackSelector(context)
     val player: ExoPlayer = ExoPlayer.Builder(context)
         .setTrackSelector(trackSelector)
@@ -211,6 +217,7 @@ fun PlayerScreen(
     onExit: () -> Unit,
 ) {
     val context = LocalContext.current
+    val activity = context as? Activity
     val viewModel: PlayerViewModel = viewModel(
         key = "player-${item.id}",
         factory = object : androidx.lifecycle.ViewModelProvider.Factory {
@@ -222,79 +229,113 @@ fun PlayerScreen(
     var showSubtitles by remember { mutableStateOf(false) }
     var showAudio by remember { mutableStateOf(false) }
     var volume by remember { mutableStateOf(100f) }
-    var showControls by remember { mutableStateOf(false) }
+    var fullscreen by remember { mutableStateOf(false) }
 
-    DisposableEffect(Unit) {
-        onDispose { }
+    // Full screen: hide the system bars, lock to landscape, expand the video.
+    DisposableEffect(fullscreen) {
+        val window = activity?.window
+        val controller = window?.let {
+            WindowCompat.getInsetsController(it, it.decorView)
+        }
+        if (fullscreen) {
+            controller?.hide(WindowInsetsCompat.Type.systemBars())
+            controller?.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            controller?.show(WindowInsetsCompat.Type.systemBars())
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+        onDispose {
+            controller?.show(WindowInsetsCompat.Type.systemBars())
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState()),
-    ) {
-        AndroidView(
-            factory = { ctx ->
-                PlayerView(ctx).apply {
-                    layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                    )
-                    useController = true
-                    setShowNextButton(false)
-                    setShowPreviousButton(false)
-                }
-            },
-            update = { it.player = viewModel.player },
+    BackHandler(enabled = fullscreen) {
+        fullscreen = false
+    }
+
+    if (fullscreen) {
+        Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(16f / 9f),
-        )
-
-        Text(
-            item.displayTitle,
-            color = NexusText,
-            fontSize = 16.sp,
-            fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(16.dp),
-        )
-
-        Row(
-            modifier = Modifier.padding(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .fillMaxSize()
+                .background(Color.Black),
         ) {
-            NexusAccentButton("−10s") { viewModel.seekBy(-10.0) }
-            NexusAccentButton("+10s") { viewModel.seekBy(10.0) }
-            NexusAccentButton("Subtitles") { showSubtitles = true }
-            NexusAccentButton("Audio") { showAudio = true }
+            PlayerSurface(
+                viewModel = viewModel,
+                modifier = Modifier.fillMaxSize(),
+            )
+            TextButton(
+                onClick = { fullscreen = false },
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(12.dp),
+            ) {
+                Text("Exit full screen", color = Color.White)
+            }
         }
+    } else {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState()),
+        ) {
+            PlayerSurface(
+                viewModel = viewModel,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(16f / 9f),
+            )
 
-        Spacer(Modifier.height(14.dp))
-        Text(
-            "Volume",
-            color = NexusMuted,
-            fontSize = 11.sp,
-            modifier = Modifier.padding(horizontal = 16.dp),
-        )
-        Slider(
-            value = volume,
-            onValueChange = {
-                volume = it
-                viewModel.setVolume((it * 100).toInt())
-            },
-            modifier = Modifier.padding(horizontal = 16.dp),
-        )
+            Text(
+                item.displayTitle,
+                color = NexusText,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(16.dp),
+            )
 
-        Spacer(Modifier.height(8.dp))
-        Text(
-            "Playback history is saved on the server. Use the TV tab to send this title to a television.",
-            color = NexusMuted,
-            fontSize = 11.sp,
-            lineHeight = 16.sp,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-        )
-        TextButton(onClick = onExit, modifier = Modifier.padding(horizontal = 8.dp)) {
-            Text("Close player", color = NexusAccent)
+            Row(
+                modifier = Modifier
+                    .padding(horizontal = 16.dp)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                NexusAccentButton("Full screen") { fullscreen = true }
+                NexusAccentButton("−10s") { viewModel.seekBy(-10.0) }
+                NexusAccentButton("+10s") { viewModel.seekBy(10.0) }
+                NexusAccentButton("Subtitles") { showSubtitles = true }
+                NexusAccentButton("Audio") { showAudio = true }
+            }
+
+            Spacer(Modifier.height(14.dp))
+            Text(
+                "Volume",
+                color = NexusMuted,
+                fontSize = 11.sp,
+                modifier = Modifier.padding(horizontal = 16.dp),
+            )
+            Slider(
+                value = volume,
+                onValueChange = {
+                    volume = it
+                    viewModel.setVolume((it * 100).toInt())
+                },
+                modifier = Modifier.padding(horizontal = 16.dp),
+            )
+
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "Playback history is saved on the server. Use the TV tab to send this title to a television.",
+                color = NexusMuted,
+                fontSize = 11.sp,
+                lineHeight = 16.sp,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+            TextButton(onClick = onExit, modifier = Modifier.padding(horizontal = 8.dp)) {
+                Text("Close player", color = NexusAccent)
+            }
         }
     }
 
@@ -346,6 +387,29 @@ fun PlayerScreen(
             },
         )
     }
+}
+
+@Composable
+private fun PlayerSurface(
+    viewModel: PlayerViewModel,
+    modifier: Modifier = Modifier,
+) {
+    AndroidView(
+        factory = { ctx ->
+            PlayerView(ctx).apply {
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                )
+                useController = true
+                setShowNextButton(false)
+                setShowPreviousButton(false)
+            }
+        },
+        update = { it.player = viewModel.player },
+        onRelease = { it.player = null },
+        modifier = modifier,
+    )
 }
 
 @Composable

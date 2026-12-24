@@ -1,5 +1,6 @@
 package io.nexus.cinema.mobile.ui
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -16,6 +17,7 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items as rowItems
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Text
@@ -58,6 +60,9 @@ fun LibraryScreen(
 ) {
     var query by remember { mutableStateOf("") }
     var sort by remember { mutableStateOf("title") }
+    var kind by remember { mutableStateOf("") }
+    var genre by remember { mutableStateOf("") }
+    var genreNames by remember { mutableStateOf<List<String>>(emptyList()) }
     var items by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var total by remember { mutableIntStateOf(0) }
     var limit by remember { mutableIntStateOf(PAGE) }
@@ -66,14 +71,22 @@ fun LibraryScreen(
     var watching by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var reloadTick by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(query, sort, targetDeviceId, reloadTick) {
+    LaunchedEffect(query, sort, kind, genre, targetDeviceId, reloadTick) {
         loading = true
         error = null
         delay(250)
         try {
-            val response = runtime.api.library(query = query, sort = sort, limit = limit, offset = 0)
+            val response = runtime.api.library(
+                query = query,
+                genre = genre,
+                kind = kind,
+                sort = sort,
+                limit = limit,
+                offset = 0,
+            )
             items = response.items
             total = response.total
+            genreNames = response.facets.genreNames
             if (watching.isEmpty()) {
                 watching = runCatching { runtime.api.history().continueWatching }.getOrDefault(emptyList())
             }
@@ -131,6 +144,39 @@ fun LibraryScreen(
             SortChip("Title", sort == "title") { sort = "title" }
             SortChip("Recent", sort == "added") { sort = "added" }
             SortChip("Year", sort == "year") { sort = "year" }
+        }
+
+        // Category: movies or series episodes.
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            SortChip("All", kind == "") { kind = ""; limit = PAGE }
+            SortChip("Movies", kind == "movie") { kind = "movie"; limit = PAGE }
+            SortChip("Series", kind == "episode") { kind = "episode"; limit = PAGE }
+        }
+
+        // Genre chips come from the library facets on the server.
+        if (genreNames.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 2.dp)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                SortChip("All genres", genre == "") { genre = ""; limit = PAGE }
+                genreNames.forEach { name ->
+                    val label = name.replaceFirstChar { it.uppercase() }
+                    SortChip(label, genre.equals(name, ignoreCase = true)) {
+                        genre = name
+                        limit = PAGE
+                    }
+                }
+            }
         }
 
         when {

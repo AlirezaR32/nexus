@@ -2,6 +2,8 @@ package io.nexus.cinema.core
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
 
 @Serializable
 data class HealthResponse(
@@ -152,7 +154,21 @@ data class LibraryResponse(
     val limit: Int = 0,
     val offset: Int = 0,
     val scan: ScanInfo? = null,
+    val facets: LibraryFacets = LibraryFacets(),
 )
+
+@Serializable
+data class LibraryFacets(
+    val genres: List<List<JsonElement>> = emptyList(),
+    val years: List<List<JsonElement>> = emptyList(),
+) {
+    /** Facet rows look like ["action", 12]; keep the genre names only. */
+    val genreNames: List<String>
+        get() = genres.mapNotNull { row ->
+            val name = (row.firstOrNull() as? JsonPrimitive)?.content
+            if (name.isNullOrBlank()) null else name
+        }
+}
 
 @Serializable
 data class ScanInfo(

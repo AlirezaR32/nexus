@@ -226,13 +226,13 @@ class PlayerViewModel(
         send("SET_SUBTITLE", subtitleIndex = index)
     }
 
-    fun setSpeed(value: Double) {
+    fun applySpeed(value: Double) {
         speed = value
         player.setPlaybackSpeed(value.toFloat())
         send("SET_SPEED", speed = value)
     }
 
-    fun setAspect(value: String) {
+    fun applyAspect(value: String) {
         aspect = value
         send("SET_ASPECT", aspect = value)
     }
@@ -677,16 +677,16 @@ fun PlayerScreen(
         "speed" -> OptionDialog(
             title = "Playback speed",
             options = listOf(0.5, 0.75, 1.0, 1.25, 1.5, 2.0).map { s ->
-                "${trimSpeed(s)}x" to { viewModel.setSpeed(s) }
+                "${trimSpeed(s)}x" to { viewModel.applySpeed(s) }
             },
             onDismiss = { dialog = null },
         )
         "aspect" -> OptionDialog(
             title = "Aspect ratio",
             options = listOf(
-                "Fit (letterbox)" to { viewModel.setAspect("fit") },
-                "Stretch (fill screen)" to { viewModel.setAspect("fill") },
-                "Zoom (crop to fill)" to { viewModel.setAspect("zoom") },
+                "Fit (letterbox)" to { viewModel.applyAspect("fit") },
+                "Stretch (fill screen)" to { viewModel.applyAspect("fill") },
+                "Zoom (crop to fill)" to { viewModel.applyAspect("zoom") },
             ),
             onDismiss = { dialog = null },
         )

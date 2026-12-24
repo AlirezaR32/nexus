@@ -286,3 +286,122 @@ def files_upload(path: str, file: UploadFile, request: Request):
     audit_action(request, "files.upload", target=out["path"][:256],
                  detail=f"{out['size']} bytes")
     return out
+
+
+# ---------------------------------------------------------------------------
+# v1.3 — file manager 2.0: search, categories, recent, analyser, thumbnails,
+# zip/extract, batch ops, trash management. Same jail + secret rules as above.
+# ---------------------------------------------------------------------------
+
+@router.get("/files/search")
+def files_search(path: str, q: str, limit: int = 200):
+    return files_adapter.search(_p(path), q, limit)
+
+
+@router.get("/files/categories")
+def files_categories(path: str):
+    return files_adapter.categories(_p(path))
+
+
+@router.get("/files/recent")
+def files_recent(path: str, limit: int = 30):
+    return files_adapter.recent(_p(path), limit)
+
+
+@router.get("/files/category")
+def files_category(path: str, cat: str, limit: int = 200):
+    return files_adapter.category_list(_p(path), cat, limit)
+
+
+@router.get("/files/analyze")
+def files_analyze(path: str, top: int = 24):
+    return files_adapter.analyze(_p(path), top)
+
+
+@router.get("/files/thumb")
+def files_thumb(path: str, size: int = 320):
+    data, ctype = files_adapter.thumbnail(_p(path), size)
+    return Response(content=data, media_type=ctype,
+                    headers={"Cache-Control": "private, max-age=86400"})
+
+
+class CompressIn(BaseModel):
+    paths: list[str] = Field(min_length=1, max_length=100)
+    name: str = Field(default="", max_length=255)
+
+
+class ExtractIn(BaseModel):
+    path: str
+    dest_dir: str
+
+
+class BatchIn(BaseModel):
+    op: str = Field(pattern=r"^(copy|move|delete)$")
+    paths: list[str] = Field(min_length=1, max_length=100)
+    dest_dir: str | None = None
+
+
+class TrashRestoreIn(BaseModel):
+    name: str = Field(min_length=1, max_length=1024)
+    dest_dir: str
+
+
+class TrashNameIn(BaseModel):
+    name: str = Field(min_length=1, max_length=1024)
+
+
+@router.post("/files/compress")
+def files_compress(body: CompressIn, request: Request):
+    security.require_same_origin(request)
+    out = files_adapter.compress([_p(p) for p in body.paths], body.name)
+    audit_action(request, "files.compress", target=out["path"][:256],
+                 detail=f"{len(body.paths)} items")
+    return out
+
+
+@router.post("/files/extract")
+def files_extract(body: ExtractIn, request: Request):
+    security.require_same_origin(request)
+    out = files_adapter.extract(_p(body.path), _p(body.dest_dir))
+    audit_action(request, "files.extract", target=out["dest"][:256],
+                 detail=f"{out['extracted']} files")
+    return out
+
+
+@router.post("/files/batch")
+def files_batch(body: BatchIn, request: Request):
+    security.require_same_origin(request)
+    out = files_adapter.batch(body.op, [_p(p) for p in body.paths],
+                              _p(body.dest_dir) if body.dest_dir else None)
+    audit_action(request, f"files.batch_{body.op}",
+                 detail=f"{out['done']}/{out['total']} ok")
+    return out
+
+
+@router.get("/files/trash")
+def files_trash_list():
+    return files_adapter.trash_list()
+
+
+@router.post("/files/trash/restore")
+def files_trash_restore(body: TrashRestoreIn, request: Request):
+    security.require_same_origin(request)
+    out = files_adapter.trash_restore(_p(body.name), _p(body.dest_dir))
+    audit_action(request, "files.trash_restore", target=out["path"][:256])
+    return out
+
+
+@router.post("/files/trash/delete")
+def files_trash_delete(body: TrashNameIn, request: Request):
+    security.require_same_origin(request)
+    out = files_adapter.trash_delete(_p(body.name))
+    audit_action(request, "files.trash_delete", target=body.name[:256])
+    return out
+
+
+@router.post("/files/trash/empty")
+def files_trash_empty(request: Request):
+    security.require_same_origin(request)
+    out = files_adapter.trash_empty()
+    audit_action(request, "files.trash_empty", detail=f"{out['removed']} items")
+    return out

@@ -89,3 +89,43 @@
     @apply rounded border border-white/10 bg-ink-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400;
   }
 }
+
+/* --------------------------- file manager 2.0 --------------------------- */
+@layer components {
+  .fm-root {
+    -webkit-tap-highlight-color: transparent;
+  }
+  /* tiles/rows: instant taps, no native long-press callout or text selection */
+  .fm-tile,
+  .fm-row {
+    touch-action: manipulation;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  .fm-area {
+    touch-action: pan-y;
+    overscroll-behavior-y: contain;
+  }
+  /* horizontal chip/breadcrumb rows: scroll but hide the bar */
+  .fm-scrollx {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+  .fm-scrollx::-webkit-scrollbar {
+    display: none;
+  }
+  @keyframes fmSheetUp {
+    from {
+      transform: translateY(48px);
+      opacity: 0.4;
+    }
+    to {
+      transform: translateY(0);
+      opacity: 1;
+    }
+  }
+  .fm-sheet {
+    animation: fmSheetUp 200ms cubic-bezier(0.2, 0.8, 0.3, 1);
+  }
+}

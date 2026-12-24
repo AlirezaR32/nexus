@@ -24,7 +24,7 @@ export const NAV: { id: Route; label: string; icon: string; hint: string; adminO
   { id: "sessions", label: "Sessions", icon: "sessions", hint: "Crush + agent sessions" },
   { id: "providers", label: "AI Providers", icon: "providers", hint: "Keys, models, usage" },
   { id: "infrastructure", label: "Infrastructure", icon: "infra", hint: "Services, disks, network" },
-  { id: "files", label: "Files", icon: "folder", hint: "File manager: browse, edit, upload" },
+  { id: "files", label: "Files", icon: "folder", hint: "File manager: browse, search, zip, analyze" },
   { id: "downloads", label: "Downloads", icon: "download", hint: "aria2 queue, speed, folder" },
   { id: "vpn", label: "VPN", icon: "vpn", hint: "Subscriptions, nodes, tests", adminOnly: true },
   { id: "cinema", label: "Cinema", icon: "film", hint: "Media library, Film2Media, covers" },

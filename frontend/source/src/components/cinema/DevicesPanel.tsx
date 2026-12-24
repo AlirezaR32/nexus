@@ -95,9 +95,14 @@ export default function DevicesPanel({ canManage }: { canManage: boolean }) {
           <div key={d.id} className="row flex-wrap">
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2">
-                <Icon name={d.kind === "tv" ? "film" : "user"} size={12} className="text-slate-500" />
+                <Icon name={d.kind === "tv" ? "tv" : "user"} size={12} className="text-slate-500" />
                 <span className="truncate text-[12.5px] font-medium text-slate-200">{d.name}</span>
                 <Badge tone={tone(d.status)} dot>{d.status}</Badge>
+                {d.online ? (
+                  <Badge tone="ok" dot>connected now</Badge>
+                ) : (
+                  <Badge tone="muted">offline</Badge>
+                )}
                 <span className="font-mono text-[10px] text-slate-600">{d.kind}</span>
               </div>
               <div className="mt-0.5 text-2xs text-slate-500">

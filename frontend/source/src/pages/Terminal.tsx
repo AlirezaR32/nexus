@@ -115,7 +115,7 @@ export default function Terminal({ role }: { role: string }) {
           {status}
         </Badge>
         <Button variant="primary" onClick={connect} disabled={status === "open" || status === "connecting"}>
-          <Icon name="play" size={12} /> {status === "closed" || status === "open" ? "New session" : "Start session"}
+          <Icon name="terminal" size={12} /> {status === "closed" || status === "open" ? "New session" : "Start session"}
         </Button>
         <Button variant="ghost" onClick={disconnect} disabled={status !== "open"}>
           <Icon name="stop" size={12} /> End

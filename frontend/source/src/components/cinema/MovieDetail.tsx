@@ -118,7 +118,7 @@ export default function MovieDetail({
           <div className="space-y-3">
             <div>
               <div className="label mb-1.5 flex items-center gap-1.5">
-                <Icon name="play" size={11} /> Audio tracks
+                <Icon name="audio" size={11} /> Audio tracks
               </div>
               {item.audio_tracks.length === 0 ? (
                 <p className="text-2xs text-slate-500">No audio streams detected.</p>

@@ -15,7 +15,7 @@ from sqlalchemy import delete, func, select
 from .. import config, rbac, security
 from ..audit import audit_action
 from ..db import SessionLocal, now
-from . import library, online
+from . import library, library_ext, online, subtitles
 from .models import (CinemaCollection, CinemaCollectionItem, CinemaDevice,
                      CinemaHistory, CinemaMedia, CinemaPairCode, CinemaSession,
                      CinemaUser)
@@ -70,6 +70,8 @@ def stats():
                    "vpn_available": bool(config.DOWNLOAD_PROXY_URL)},
         "registration": config.CINEMA_ALLOW_REGISTRATION,
         "tmdb": bool(config.TMDB_API_KEY),
+        "subtitles": {"opensubtitles": bool(config.OPENSUBTITLES_API_KEY),
+                      "subdl": bool(config.SUBDL_API_KEY)},
         "ffmpeg": bool(library._ffprobe_bin()),
         "limits": {"scan_limit": config.CINEMA_SCAN_LIMIT,
                    "scan_depth": config.CINEMA_SCAN_DEPTH,
@@ -94,9 +96,18 @@ def admin_library(q: str = Query("", max_length=200),
             db, q=q, genre=genre, year=year, kind=kind, collection=collection,
             sort=sort, order=order, limit=limit, offset=offset,
             include_hidden=include_hidden, include_missing=include_missing)
+        items = [library_ext.media_dict(r, prefix="/api/cinema/v1/admin",
+                                        include_path=True) for r in rows]
+        ids = [int(i["id"]) for i in items if i.get("id") is not None]
+        from .subtitles import external_dict, external_rows
+        for item in items:
+            base_subs = item.get("subtitles") or []
+            for row in external_rows(db, int(item["id"])):
+                base_subs.append(external_dict(row, len(base_subs),
+                                               "/api/cinema/v1/admin"))
+            item["subtitles"] = base_subs
         return {
-            "items": [library.media_dict(r, prefix="/api/cinema/v1/admin",
-                                         include_path=True) for r in rows],
+            "items": items,
             "total": total, "limit": limit, "offset": offset,
             "facets": library.facets(db),
             "collections": library.list_collections(db),
@@ -110,8 +121,13 @@ def admin_media(media_id: int):
         row = db.get(CinemaMedia, media_id)
         if row is None:
             raise HTTPException(404, "Media not found")
-        item = library.media_dict(row, prefix="/api/cinema/v1/admin",
-                                  include_path=True)
+        item = library_ext.media_dict(row, prefix="/api/cinema/v1/admin",
+                                      include_path=True)
+        from .subtitles import external_dict, external_rows
+        subs = item.get("subtitles") or []
+        for ext in external_rows(db, media_id):
+            subs.append(external_dict(ext, len(subs), "/api/cinema/v1/admin"))
+        item["subtitles"] = subs
         item["history_count"] = db.scalar(select(func.count()).select_from(
             CinemaHistory).where(CinemaHistory.media_id == media_id)) or 0
         return item
@@ -144,8 +160,33 @@ def refresh_metadata(media_id: int, request: Request):
         row = library.enrich_media(db, media_id)
         audit_action(request, "cinema.metadata", target=str(media_id),
                      detail=f"tmdb={row.tmdb_id}")
-        return library.media_dict(row, prefix="/api/cinema/v1/admin",
-                                  include_path=True)
+        return library_ext.media_dict(row, prefix="/api/cinema/v1/admin",
+                                      include_path=True)
+
+
+@router.get("/media/{media_id}/artwork")
+def artwork_candidates(media_id: int):
+    """Online poster/backdrop choices from TMDB for this title."""
+    with SessionLocal() as db:
+        return library_ext.artwork_candidates(db, media_id)
+
+
+class ArtworkIn(BaseModel):
+    poster_path: str | None = Field(default=None, max_length=120)
+    backdrop_path: str | None = Field(default=None, max_length=120)
+
+
+@write.post("/media/{media_id}/artwork")
+def choose_artwork(media_id: int, body: ArtworkIn, request: Request):
+    """Download the chosen TMDB poster/backdrop and store it for this title."""
+    with SessionLocal() as db:
+        row = library_ext.apply_artwork(db, media_id, body.poster_path,
+                                        body.backdrop_path)
+        audit_action(request, "cinema.artwork", target=str(media_id),
+                     detail=f"poster={bool(body.poster_path)} "
+                            f"backdrop={bool(body.backdrop_path)}")
+        return library_ext.media_payload(db, row, prefix="/api/cinema/v1/admin",
+                                         include_path=True)
 
 
 class HiddenIn(BaseModel):
@@ -176,6 +217,7 @@ def forget_media(media_id: int, request: Request):
         db.execute(delete(CinemaHistory).where(CinemaHistory.media_id == media_id))
         db.execute(delete(CinemaCollectionItem).where(
             CinemaCollectionItem.media_id == media_id))
+        subtitles.delete_for_media(db, media_id)
         db.delete(row)
         db.commit()
     audit_action(request, "cinema.forget", target=str(media_id),
@@ -421,6 +463,8 @@ def cinema_settings():
         "film2media_base": config.FILM2MEDIA_BASE,
         "film2media_mirrors": config.FILM2MEDIA_MIRRORS,
         "tmdb_configured": bool(config.TMDB_API_KEY),
+        "opensubtitles_configured": bool(config.OPENSUBTITLES_API_KEY),
+        "subdl_configured": bool(config.SUBDL_API_KEY),
         "registration": config.CINEMA_ALLOW_REGISTRATION,
         "max_sessions": config.CINEMA_MAX_ACTIVE_SESSIONS,
         "access_ttl_s": config.CINEMA_ACCESS_TTL_S,

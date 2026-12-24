@@ -1,6 +1,8 @@
 package io.nexus.cinema.mobile.ui
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -8,16 +10,19 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.items as rowItems
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -29,19 +34,23 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.nexus.cinema.core.EmptyState
 import io.nexus.cinema.core.ErrorState
+import io.nexus.cinema.core.LibraryFacets
 import io.nexus.cinema.core.LoadingState
 import io.nexus.cinema.core.MediaCard
 import io.nexus.cinema.core.MediaItem
 import io.nexus.cinema.core.NexusAccent
 import io.nexus.cinema.core.NexusBackground
 import io.nexus.cinema.core.NexusButton
+import io.nexus.cinema.core.NexusDim
 import io.nexus.cinema.core.NexusField
 import io.nexus.cinema.core.NexusMuted
+import io.nexus.cinema.core.NexusPill
 import io.nexus.cinema.core.NexusText
 import io.nexus.cinema.mobile.CinemaRuntime
 import kotlinx.coroutines.delay
@@ -51,37 +60,75 @@ private const val PAGE = 48
 @Composable
 fun LibraryScreen(
     runtime: CinemaRuntime,
+    initialGenre: String?,
     targetDeviceId: String?,
     onOpen: (MediaItem) -> Unit,
     onDevices: () -> Unit,
-    onLogout: () -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
     var sort by remember { mutableStateOf("title") }
+    var kind by remember { mutableStateOf("") }
+    var genre by remember { mutableStateOf(initialGenre.orEmpty()) }
+    var year by remember { mutableStateOf("") }
+    var country by remember { mutableStateOf("") }
+    var director by remember { mutableStateOf("") }
+    var actor by remember { mutableStateOf("") }
+    var favoritesOnly by remember { mutableStateOf(false) }
+    var facets by remember { mutableStateOf(LibraryFacets()) }
     var items by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var total by remember { mutableIntStateOf(0) }
     var limit by remember { mutableIntStateOf(PAGE) }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
-    var watching by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
     var reloadTick by remember { mutableIntStateOf(0) }
+    var showFilters by remember { mutableStateOf(false) }
 
-    LaunchedEffect(query, sort, targetDeviceId, reloadTick) {
+    LaunchedEffect(initialGenre) {
+        if (!initialGenre.isNullOrBlank()) {
+            genre = initialGenre
+            limit = PAGE
+        }
+    }
+
+    val filtered = query.isNotBlank() || genre.isNotBlank() || year.isNotBlank() ||
+        country.isNotBlank() || director.isNotBlank() || actor.isNotBlank() || favoritesOnly
+
+    LaunchedEffect(query, sort, kind, genre, year, country, director, actor, favoritesOnly, limit, targetDeviceId, reloadTick) {
         loading = true
         error = null
-        delay(250)
+        if (query.isNotBlank()) delay(300)
         try {
-            val response = runtime.api.library(query = query, sort = sort, limit = limit, offset = 0)
+            val response = runtime.api.library(
+                query = query,
+                genre = genre,
+                kind = kind,
+                year = year.toIntOrNull(),
+                country = country,
+                director = director,
+                actor = actor,
+                favorite = favoritesOnly,
+                sort = sort,
+                limit = limit,
+                offset = 0,
+            )
             items = response.items
             total = response.total
-            if (watching.isEmpty()) {
-                watching = runCatching { runtime.api.history().continueWatching }.getOrDefault(emptyList())
-            }
+            facets = response.facets
         } catch (e: Exception) {
             error = e.message ?: "Could not load the library"
         } finally {
             loading = false
         }
+    }
+
+    fun clearFilters() {
+        genre = ""
+        year = ""
+        country = ""
+        director = ""
+        actor = ""
+        favoritesOnly = false
+        limit = PAGE
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -92,87 +139,116 @@ fun LibraryScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("Library", color = NexusText, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                Text("Library", color = NexusText, fontSize = 23.sp, fontWeight = FontWeight.Bold)
                 Text(
                     if (targetDeviceId != null) "Choose a title to play on the TV"
-                    else "$total titles · ${runtime.store.username.ifBlank { "cinema" }}",
+                    else "$total titles · Movies & TV shows",
                     color = NexusMuted,
                     fontSize = 11.sp,
                 )
             }
-            TextButton(onClick = onDevices) { Text("TV", color = NexusText) }
-            TextButton(onClick = onLogout) { Text("Sign out", color = NexusMuted) }
-        }
-
-        if (targetDeviceId != null) {
-            Text(
-                "TV mode: tapping a title opens its detail page with Play on TV.",
-                color = NexusAccent,
-                fontSize = 11.sp,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-            )
+            if (targetDeviceId != null) {
+                Text(
+                    "TV",
+                    color = NexusAccent,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clickable(onClick = onDevices)
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                )
+            }
         }
 
         NexusField(
             value = query,
-            onValueChange = { query = it },
-            label = "Search the library",
+            onValueChange = { query = it; limit = PAGE },
+            label = "Search movies, series, actors…",
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 6.dp),
+                .padding(horizontal = 16.dp),
         )
 
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 4.dp),
+                .padding(horizontal = 16.dp, vertical = 10.dp)
+                .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            SortChip("Title", sort == "title") { sort = "title" }
-            SortChip("Recent", sort == "added") { sort = "added" }
-            SortChip("Year", sort == "year") { sort = "year" }
+            NexusPill("All", kind == "" && !favoritesOnly) {
+                kind = ""; favoritesOnly = false; limit = PAGE
+            }
+            NexusPill("Movies", kind == "movie" && !favoritesOnly) {
+                kind = "movie"; favoritesOnly = false; limit = PAGE
+            }
+            NexusPill("TV Shows", kind == "episode" && !favoritesOnly) {
+                kind = "episode"; favoritesOnly = false; limit = PAGE
+            }
+            NexusPill("♥ Favorites", favoritesOnly) {
+                favoritesOnly = !favoritesOnly; limit = PAGE
+            }
+            NexusPill("Filters" + if (filtered) " •" else "", showFilters) { showFilters = true }
+            NexusPill("Title", sort == "title") { sort = "title"; limit = PAGE }
+            NexusPill("Recent", sort == "added") { sort = "added"; limit = PAGE }
+            NexusPill("Year", sort == "year") { sort = "year"; limit = PAGE }
+            NexusPill("Rating", sort == "rating") { sort = "rating"; limit = PAGE }
+            NexusPill("Most watched", sort == "watched") { sort = "watched"; limit = PAGE }
+        }
+
+        if (filtered) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 2.dp)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val labels = buildList {
+                    if (genre.isNotBlank()) add("Genre: ${genre.replaceFirstChar { it.uppercase() }}")
+                    if (year.isNotBlank()) add("Year: $year")
+                    if (country.isNotBlank()) add("Country: ${country.replaceFirstChar { it.uppercase() }}")
+                    if (director.isNotBlank()) add("Director: $director")
+                    if (actor.isNotBlank()) add("Actor: $actor")
+                    if (favoritesOnly) add("Favorites")
+                }
+                labels.forEach { label ->
+                    Text(
+                        label,
+                        color = NexusAccent,
+                        fontSize = 11.sp,
+                        modifier = Modifier
+                            .background(Color(0xFF0E2B2B), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                    )
+                }
+                Text(
+                    "Clear",
+                    color = NexusText,
+                    fontSize = 11.sp,
+                    modifier = Modifier
+                        .clickable { clearFilters() }
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                )
+            }
         }
 
         when {
             loading && items.isEmpty() -> LoadingState("Loading your library…")
             error != null && items.isEmpty() -> ErrorState(error ?: "", onRetry = { reloadTick++ })
             items.isEmpty() -> EmptyState(
-                "No titles yet. On the server, open NEXUS → Cinema and scan your media folder."
+                if (filtered) "No titles match these filters."
+                else "No titles yet. Scan your media folder from the NEXUS Cinema page on the server."
             )
             else -> LazyVerticalGrid(
                 columns = GridCells.Adaptive(minSize = 108.dp),
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
-                if (watching.isNotEmpty()) {
-                    item(span = { GridItemSpan(maxLineSpan) }) {
-                        Column {
-                            Text(
-                                "Continue watching",
-                                color = NexusText,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
-                            )
-                            LazyRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                contentPadding = PaddingValues(horizontal = 4.dp),
-                            ) {
-                                rowItems(watching, key = { "w${it.id}" }) { item ->
-                                    MediaCard(
-                                        item = item,
-                                        onClick = { onOpen(item) },
-                                        baseUrl = runtime.baseUrl,
-                                        modifier = Modifier.width(104.dp),
-                                    )
-                                }
-                            }
-                            Spacer(Modifier.height(8.dp))
-                        }
-                    }
-                }
                 items(items, key = { it.id }) { item ->
                     MediaCard(
                         item = item,
@@ -188,12 +264,10 @@ fun LibraryScreen(
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
                             NexusButton(
-                                text = "Load more (${items.size} / $total)",
+                                text = if (loading) "Loading…" else "Load more (${items.size} / $total)",
                                 primary = false,
-                                onClick = {
-                                    limit += PAGE
-                                    reloadTick++
-                                },
+                                enabled = !loading,
+                                onClick = { limit += PAGE },
                             )
                         }
                     }
@@ -201,19 +275,114 @@ fun LibraryScreen(
             }
         }
     }
+
+    if (showFilters) {
+        FilterDialog(
+            facets = facets,
+            genre = genre, year = year, country = country, director = director, actor = actor,
+            onGenre = { genre = it; limit = PAGE },
+            onYear = { year = it; limit = PAGE },
+            onCountry = { country = it; limit = PAGE },
+            onDirector = { director = it; limit = PAGE },
+            onActor = { actor = it; limit = PAGE },
+            onClear = { clearFilters() },
+            onClose = { showFilters = false },
+        )
+    }
 }
 
 @Composable
-private fun SortChip(label: String, selected: Boolean, onClick: () -> Unit) {
-    FilterChip(
-        selected = selected,
-        onClick = onClick,
-        label = { Text(label, fontSize = 11.sp) },
-        colors = FilterChipDefaults.filterChipColors(
-            containerColor = NexusBackground,
-            labelColor = NexusMuted,
-            selectedContainerColor = NexusAccent,
-            selectedLabelColor = NexusBackground,
-        ),
+private fun FilterDialog(
+    facets: LibraryFacets,
+    genre: String, year: String, country: String, director: String, actor: String,
+    onGenre: (String) -> Unit,
+    onYear: (String) -> Unit,
+    onCountry: (String) -> Unit,
+    onDirector: (String) -> Unit,
+    onActor: (String) -> Unit,
+    onClear: () -> Unit,
+    onClose: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onClose,
+        containerColor = io.nexus.cinema.core.NexusSurfaceHigh,
+        title = { Text("Filters", color = NexusText, fontWeight = FontWeight.SemiBold) },
+        confirmButton = {
+            TextButton(onClick = onClose) { Text("Done", color = NexusAccent) }
+        },
+        dismissButton = {
+            TextButton(onClick = onClear) { Text("Clear all", color = NexusMuted) }
+        },
+        text = {
+            Column(modifier = Modifier.heightIn(max = 430.dp).verticalScroll(rememberScrollState())) {
+                FilterGroup(
+                    title = "Genre",
+                    options = facets.genreNames.map { it.replaceFirstChar { c -> c.uppercase() } },
+                    selected = genre,
+                    onSelect = { onGenre(if (it.lowercase() == genre) "" else it.lowercase()) },
+                )
+                FilterGroup(
+                    title = "Year",
+                    options = facets.yearLabels,
+                    selected = year,
+                    onSelect = { onYear(if (it == year) "" else it) },
+                )
+                FilterGroup(
+                    title = "Country",
+                    options = facets.countryNames.map { it.replaceFirstChar { c -> c.uppercase() } },
+                    selected = country,
+                    onSelect = { onCountry(if (it == country) "" else it.lowercase()) },
+                )
+                FilterGroup(
+                    title = "Director",
+                    options = facets.directorNames,
+                    selected = director,
+                    onSelect = { onDirector(if (it == director) "" else it) },
+                )
+                FilterGroup(
+                    title = "Actor",
+                    options = facets.actorNames,
+                    selected = actor,
+                    onSelect = { onActor(if (it == actor) "" else it) },
+                )
+                if (facets.directorNames.isEmpty() && facets.actorNames.isEmpty()) {
+                    Text(
+                        "Director, actor and country filters appear after metadata is fetched from TMDB on the server.",
+                        color = NexusMuted,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
+                }
+            }
+        },
     )
+}
+
+@Composable
+private fun FilterGroup(
+    title: String,
+    options: List<String>,
+    selected: String,
+    onSelect: (String) -> Unit,
+) {
+    if (options.isEmpty()) return
+    Column(modifier = Modifier.padding(bottom = 10.dp)) {
+        Text(title, color = NexusMuted, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(6.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            options.forEach { option ->
+                NexusPill(
+                    text = option,
+                    selected = option.equals(selected, ignoreCase = true),
+                    onClick = { onSelect(option) },
+                )
+            }
+        }
+    }
 }

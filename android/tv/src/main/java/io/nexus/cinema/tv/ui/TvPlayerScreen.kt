@@ -1,10 +1,9 @@
 package io.nexus.cinema.tv.ui
 
-import io.nexus.cinema.core.absoluteStream
-import io.nexus.cinema.core.absoluteUrl
 import android.view.ViewGroup
-import androidx.compose.foundation.BorderStroke
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,12 +13,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -32,6 +28,11 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -45,20 +46,24 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultHttpDataSource
-import androidx.media3.datasource.HttpDataSource
-import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import io.nexus.cinema.core.CommandRequest
+import io.nexus.cinema.core.Format
 import io.nexus.cinema.core.MediaItem
 import io.nexus.cinema.core.NexusAccent
 import io.nexus.cinema.core.NexusMuted
 import io.nexus.cinema.core.NexusText
-import io.nexus.cinema.core.PlayerState
 import io.nexus.cinema.core.PlaybackReducer
+import io.nexus.cinema.core.PlayerState
 import io.nexus.cinema.core.SessionState
 import io.nexus.cinema.core.WsEvent
+import io.nexus.cinema.core.absoluteStream
+import io.nexus.cinema.core.absoluteUrl
 import io.nexus.cinema.tv.TvRuntime
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -68,21 +73,16 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
-/**
- * TV player. Two modes:
- *  - library playback: streams a library item from the server and keeps a
- *    playback session in sync (commands + PROGRESS heartbeats + remote state);
- *  - direct link playback (`directUrl != null`): plays an arbitrary http(s)
- *    media URL locally, with no session and no server sync.
- */
+/** A validated online stream sent to the TV (from the phone or the TV's own session). */
+data class TvOnlinePlay(val url: String, val kind: String, val title: String)
+
 class TvPlayerViewModel(
     private val runtime: TvRuntime,
-    val item: MediaItem,
+    val item: MediaItem?,
+    val online: TvOnlinePlay?,
+    hint: SessionState?,
     appContext: android.content.Context,
-    val directUrl: String? = null,
-    val startAt: Double = 0.0,
 ) : ViewModel() {
-    private val sessionless = directUrl != null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     val trackSelector = DefaultTrackSelector(appContext)
     val player: ExoPlayer = ExoPlayer.Builder(appContext)
@@ -91,150 +91,141 @@ class TvPlayerViewModel(
     val error = MutableStateFlow<String?>(null)
     val stopped = MutableStateFlow(false)
     val state = MutableStateFlow<PlayerState?>(null)
-    val playing = MutableStateFlow(false)
 
     private var sessionId: String? = null
     private var lastRevision = -1L
-    private var applyingRemote = false
-    private var retriedAuth = false
+    private var lastSentPosition = -1.0
 
     init {
-        player.addListener(object : Player.Listener {
-            override fun onIsPlayingChanged(isPlaying: Boolean) {
-                playing.value = isPlaying
+        val dataSourceFactory = DefaultHttpDataSource.Factory()
+            .setDefaultRequestProperties(if (online != null) emptyMap() else runtime.api.authHeaders)
+            .setAllowCrossProtocolRedirects(true)
+        val startPosition = hint?.positionSeconds
+            ?: (item?.resumePositionSeconds ?: 0.0)
+        if (item != null) {
+            val subtitles = item.subtitles.filter { !it.embedded && !it.url.isNullOrBlank() }.map { track ->
+                PlayerMediaItem.SubtitleConfiguration.Builder(
+                    android.net.Uri.parse(track.absoluteUrl(runtime.baseUrl))
+                )
+                    .setMimeType(
+                        when (track.codec?.lowercase()) {
+                            "webvtt" -> MimeTypes.TEXT_VTT
+                            "ass", "ssa" -> MimeTypes.TEXT_SSA
+                            else -> MimeTypes.APPLICATION_SUBRIP
+                        }
+                    )
+                    .setLanguage(track.language ?: "und")
+                    .setLabel(track.title ?: track.language ?: "Subtitle")
+                    .setSelectionFlags(0)
+                    .build()
             }
-
-            override fun onPlayerError(exception: PlaybackException) {
-                error.value = describePlaybackError(exception)
-                if (!sessionless && !retriedAuth && isAuthFailure(exception)) {
-                    retriedAuth = true
-                    scope.launch {
-                        // A 401 mid-stream means the access token expired;
-                        // `me()` transparently refreshes the token pair.
-                        runCatching { runtime.api.me() }
-                            .onSuccess { retriedAuth = false; prepareSource() }
-                            .onFailure { error.value = "Session expired — please sign in again" }
-                    }
-                }
+            val mediaItem = PlayerMediaItem.Builder()
+                .setUri(item.absoluteStream(runtime.baseUrl))
+                .setSubtitleConfigurations(subtitles)
+                .build()
+            player.setMediaSource(
+                ProgressiveMediaSource.Factory(dataSourceFactory).createMediaSource(mediaItem)
+            )
+        } else {
+            val stream = online ?: TvOnlinePlay("", "direct", "Online stream")
+            val builder = PlayerMediaItem.Builder().setUri(stream.url)
+            when (stream.kind) {
+                "hls" -> builder.setMimeType(MimeTypes.APPLICATION_M3U8)
+                "dash" -> builder.setMimeType(MimeTypes.APPLICATION_MPD)
+            }
+            player.setMediaSource(
+                DefaultMediaSourceFactory(dataSourceFactory).createMediaSource(builder.build())
+            )
+        }
+        player.prepare()
+        if (startPosition > 1) {
+            player.seekTo((startPosition * 1000).toLong())
+        }
+        player.addListener(object : Player.Listener {
+            override fun onPlayerError(e: PlaybackException) {
+                error.value = "Playback error: ${e.errorCodeName}"
             }
         })
-        prepareSource()
 
-        if (!sessionless) {
+        if (hint != null) {
+            // Session already started on this TV (sent from the phone): join it.
+            sessionId = hint.id
+            lastRevision = hint.revision
+            state.value = PlaybackReducer.reduce(null, hint, null)
+            player.playWhenReady = hint.status == "playing"
+            player.setPlaybackSpeed((hint.speed.takeIf { it > 0 } ?: 1.0).toFloat())
+            player.volume = (hint.volume / 100f).coerceIn(0f, 1f)
+        } else {
+            player.playWhenReady = true
             scope.launch {
                 runCatching {
-                    runtime.api.createSession(
-                        mediaId = item.id,
-                        deviceId = runtime.store.deviceId.ifBlank { null },
-                        positionSeconds = if (startAt > 1) startAt else item.resumePositionSeconds,
-                    )
+                    if (item != null) {
+                        runtime.api.createSession(
+                            mediaId = item.id,
+                            deviceId = runtime.store.deviceId.ifBlank { null },
+                            positionSeconds = startPosition,
+                        )
+                    } else {
+                        val stream = online ?: TvOnlinePlay("", "direct", "Online stream")
+                        runtime.api.createOnlineSession(
+                            url = stream.url,
+                            kind = stream.kind,
+                            title = stream.title,
+                            deviceId = runtime.store.deviceId.ifBlank { null },
+                            positionSeconds = startPosition,
+                        )
+                    }
                 }.onSuccess { session ->
                     sessionId = session.id
                     lastRevision = session.revision
                     state.value = PlaybackReducer.reduce(null, session, runtime.store.deviceId)
                 }.onFailure { error.value = it.message }
             }
-            // Keep the server-side position fresh so the phone remote always
-            // shows where the TV actually is.
-            scope.launch {
-                while (true) {
-                    delay(5_000)
-                    if (player.isPlaying) {
-                        send("PROGRESS", position = player.currentPosition / 1000.0)
-                    }
-                }
+        }
+        scope.launch {
+            while (true) {
+                delay(5000)
+                syncPosition()
             }
         }
     }
 
-    private fun buildMediaItem(): PlayerMediaItem {
-        if (sessionless) {
-            return PlayerMediaItem.Builder().setUri(directUrl!!).build()
-        }
-        val subtitles = item.subtitles.filter { !it.embedded }.map { track ->
-            PlayerMediaItem.SubtitleConfiguration.Builder(
-                android.net.Uri.parse(track.absoluteUrl(runtime.baseUrl))
-            )
-                .setMimeType(
-                    when (track.codec) {
-                        "webvtt" -> MimeTypes.TEXT_VTT
-                        "ass", "ssa" -> MimeTypes.TEXT_SSA
-                        else -> MimeTypes.APPLICATION_SUBRIP
-                    }
-                )
-                .setLanguage(track.language ?: "und")
-                .setSelectionFlags(0)
-                .build()
-        }
-        return PlayerMediaItem.Builder()
-            .setUri(item.absoluteStream(runtime.baseUrl))
-            .setSubtitleConfigurations(subtitles)
-            .build()
+    /** Feed a WebSocket frame into the player. Only frames for this TV are used. */
+    fun onPlayback(session: SessionState, originDeviceId: String?) {
+        if (session.deviceId != runtime.store.deviceId) return
+        if (sessionId == null) sessionId = session.id
+        if (session.id != sessionId) return
+        val reduced = PlaybackReducer.reduce(state.value, session, originDeviceId) ?: return
+        applyServerState(reduced)
     }
 
-    private fun dataSourceFactory(): DefaultHttpDataSource.Factory =
-        DefaultHttpDataSource.Factory()
-            .setDefaultRequestProperties(runtime.api.authHeaders)
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15_000)
-            .setReadTimeoutMs(45_000)
-
-    private fun prepareSource() {
-        player.setMediaSource(
-            ProgressiveMediaSource.Factory(dataSourceFactory())
-                .createMediaSource(buildMediaItem())
-        )
-        player.prepare()
-        val start = if (sessionless) startAt
-        else if (startAt > 1) startAt else item.resumePositionSeconds
-        if (start > 1) player.seekTo((start * 1000).toLong())
-        player.playWhenReady = true
-    }
-
-    private fun isAuthFailure(exception: PlaybackException): Boolean {
-        val cause = exception.cause
-        return cause is HttpDataSource.InvalidResponseCodeException && cause.responseCode == 401
-    }
-
-    private fun describePlaybackError(exception: PlaybackException): String {
-        val cause = exception.cause
-        val detail = when (cause) {
-            is HttpDataSource.InvalidResponseCodeException ->
-                "the server answered HTTP ${cause.responseCode}"
-            is HttpDataSource.HttpDataSourceException ->
-                cause.message ?: "network connection failed"
-            else -> cause?.message ?: exception.errorCodeName
-        }
-        return "Playback error — ${exception.errorCodeName}: ${detail.take(180)}"
-    }
-
-    fun applyServerState(incoming: PlayerState) {
-        if (sessionless) return
-        if (sessionId != null && incoming.sessionId != sessionId) return
+    private fun applyServerState(incoming: PlayerState) {
         if (incoming.revision <= lastRevision) return
         lastRevision = incoming.revision
         state.value = incoming
         if (incoming.originDeviceId == runtime.store.deviceId) return
-        applyingRemote = true
-        try {
-            when (incoming.status) {
-                "playing" -> {
-                    if (player.currentPosition / 1000.0 < incoming.positionSeconds - 3 ||
-                        player.currentPosition / 1000.0 > incoming.positionSeconds + 3
-                    ) {
-                        player.seekTo((incoming.positionSeconds * 1000).toLong())
-                    }
-                    player.play()
-                }
-                "paused" -> player.pause()
-                "stopped", "ended" -> {
-                    player.stop()
-                    stopped.value = true
-                }
+        when (incoming.status) {
+            "playing" -> {
+                val diff = kotlin.math.abs(player.currentPosition / 1000.0 - incoming.positionSeconds)
+                if (diff > 3) player.seekTo((incoming.positionSeconds * 1000).toLong())
+                player.play()
             }
-            player.volume = (incoming.volume / 100f).coerceIn(0f, 1f)
-        } finally {
-            applyingRemote = false
+            "paused" -> {
+                val diff = kotlin.math.abs(player.currentPosition / 1000.0 - incoming.positionSeconds)
+                if (diff > 3) player.seekTo((incoming.positionSeconds * 1000).toLong())
+                player.pause()
+            }
+            "stopped", "ended" -> {
+                player.stop()
+                stopped.value = true
+            }
+        }
+        player.volume = (incoming.volume / 100f).coerceIn(0f, 1f)
+        player.setPlaybackSpeed((incoming.speed.takeIf { it > 0 } ?: 1.0).toFloat())
+        if (incoming.subtitleIndex < 0) {
+            val params = trackSelector.buildUponParameters()
+                .setRendererDisabled(C.TRACK_TYPE_TEXT, true)
+            trackSelector.parameters = params.build()
         }
     }
 
@@ -259,18 +250,19 @@ class TvPlayerViewModel(
     }
 
     fun seekBy(deltaSeconds: Double) {
-        val target = ((player.currentPosition / 1000.0) + deltaSeconds).coerceAtLeast(0.0)
+        val target = (player.currentPosition / 1000.0 + deltaSeconds).coerceAtLeast(0.0)
         player.seekTo((target * 1000).toLong())
         send("SEEK", position = target)
     }
 
     fun setVolume(percent: Int) {
-        player.volume = (percent / 100f).coerceIn(0f, 1f)
-        send("SET_VOLUME", volume = percent)
+        val clamped = percent.coerceIn(0, 100)
+        player.volume = (clamped / 100f).coerceIn(0f, 1f)
+        send("SET_VOLUME", volume = clamped)
     }
 
     fun selectSubtitle(index: Int) {
-        val track = item.subtitles.getOrNull(index)
+        val track = item?.subtitles?.getOrNull(index)
         val params = trackSelector.buildUponParameters()
         if (index < 0 || track == null) {
             params.setRendererDisabled(C.TRACK_TYPE_TEXT, true)
@@ -283,15 +275,30 @@ class TvPlayerViewModel(
     }
 
     fun selectAudio(index: Int) {
-        val track = item.audioTracks.getOrNull(index)
+        val track = item?.audioTracks?.getOrNull(index)
         val params = trackSelector.buildUponParameters()
         track?.language?.let { params.setPreferredAudioLanguage(it) }
         trackSelector.parameters = params.build()
         send("SET_AUDIO_TRACK", audioIndex = index)
     }
 
-    private fun send(command: String, position: Double? = null, volume: Int? = null,
-                     subtitleIndex: Int? = null, audioIndex: Int? = null) {
+    private fun syncPosition() {
+        if (!player.isPlaying) return
+        val position = player.currentPosition / 1000.0
+        if (kotlin.math.abs(position - lastSentPosition) < 5) return
+        lastSentPosition = position
+        // PROGRESS keeps the server position fresh without touching the
+        // status or polluting the watch history / audit trail.
+        send("PROGRESS", position = position)
+    }
+
+    private fun send(
+        command: String,
+        position: Double? = null,
+        volume: Int? = null,
+        subtitleIndex: Int? = null,
+        audioIndex: Int? = null,
+    ) {
         val id = sessionId ?: return
         scope.launch(Dispatchers.IO) {
             runCatching {
@@ -305,26 +312,7 @@ class TvPlayerViewModel(
                         audioIndex = audioIndex,
                     )
                 )
-            }.onFailure { cause ->
-                // A 401 here means the token expired between commands; refresh
-                // once and retry the same command.
-                if (cause is io.nexus.cinema.core.CinemaApiException && cause.code == 401) {
-                    runCatching { runtime.api.me() }.onSuccess {
-                        runCatching {
-                            runtime.api.command(
-                                id,
-                                CommandRequest(
-                                    command = command,
-                                    positionSeconds = position,
-                                    volume = volume,
-                                    subtitleIndex = subtitleIndex,
-                                    audioIndex = audioIndex,
-                                )
-                            )
-                        }
-                    }
-                }
-            }
+            }.onFailure { error.value = it.message }
         }
     }
 
@@ -342,53 +330,102 @@ class TvPlayerViewModel(
 @Composable
 fun TvPlayerScreen(
     runtime: TvRuntime,
-    item: MediaItem,
+    item: MediaItem?,
+    online: TvOnlinePlay?,
+    hint: SessionState?,
+    key: String,
     onExit: () -> Unit,
-    directUrl: String? = null,
-    startAt: Double = 0.0,
+    onNext: (MediaItem) -> Unit,
 ) {
     val context = LocalContext.current
     val viewModel: TvPlayerViewModel = viewModel(
-        key = if (directUrl != null) "tv-player-url-$directUrl" else "tv-player-${item.id}",
+        key = key,
         factory = object : androidx.lifecycle.ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T =
-                TvPlayerViewModel(runtime, item, context.applicationContext, directUrl, startAt) as T
+                TvPlayerViewModel(runtime, item, online, hint, context.applicationContext) as T
         },
     )
+    var controlsVisible by remember { mutableStateOf(true) }
     var showSubtitles by remember { mutableStateOf(false) }
     var showAudio by remember { mutableStateOf(false) }
     var errorText by remember { mutableStateOf<String?>(null) }
-    val focusRequester = remember { FocusRequester() }
+    val playerState by viewModel.state.collectAsState()
+    val stopped by viewModel.stopped.collectAsState()
+    val apiError by viewModel.error.collectAsState()
+    val rootFocus = remember { FocusRequester() }
+    val controlsFocus = remember { FocusRequester() }
 
-    LaunchedEffect(item.id, directUrl) {
-        focusRequester.requestFocus()
-    }
-    LaunchedEffect(item.id, directUrl) {
+    LaunchedEffect(key) {
         runtime.startRealtime()
-        if (directUrl != null) return@LaunchedEffect
         runtime.ws.events.collect { event ->
             when (event) {
-                is WsEvent.Playback -> {
-                    val reduced = PlaybackReducer.reduce(viewModel.state.value, event.session, event.originDeviceId)
-                    if (reduced != null) viewModel.applyServerState(reduced)
-                }
+                is WsEvent.Playback -> viewModel.onPlayback(event.session, event.originDeviceId)
                 is WsEvent.Failure -> errorText = event.message
                 else -> Unit
             }
         }
     }
-    val stopped by viewModel.stopped.collectAsState()
     LaunchedEffect(stopped) { if (stopped) onExit() }
-    val apiError by viewModel.error.collectAsState()
     LaunchedEffect(apiError) { errorText = apiError }
-    val isPlaying by viewModel.playing.collectAsState()
 
-    DisposableEffect(Unit) {
-        onDispose { }
+    // Auto-hide controls after a few seconds without interaction.
+    LaunchedEffect(controlsVisible, showSubtitles, showAudio) {
+        if (controlsVisible && !showSubtitles && !showAudio) {
+            delay(6000)
+            controlsVisible = false
+        }
+    }
+    LaunchedEffect(controlsVisible) {
+        runCatching { if (controlsVisible) controlsFocus.requestFocus() else rootFocus.requestFocus() }
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+    BackHandler { onExit() }
+
+    val aspect = playerState?.aspect ?: "fit"
+    val title = when {
+        item != null && item.kind == "episode" -> item.episodeLabel
+        item != null -> item.displayTitle
+        else -> online?.title?.ifBlank { "Online stream" } ?: "Online stream"
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .focusRequester(rootFocus)
+            .focusable()
+            .onKeyEvent { keyEvent ->
+                if (keyEvent.type != KeyEventType.KeyDown || controlsVisible) return@onKeyEvent false
+                when (keyEvent.key) {
+                    Key.DirectionCenter, Key.Enter -> {
+                        viewModel.togglePlayPause()
+                        true
+                    }
+                    Key.DirectionLeft -> {
+                        viewModel.seekBy(-10.0)
+                        true
+                    }
+                    Key.DirectionRight -> {
+                        viewModel.seekBy(10.0)
+                        true
+                    }
+                    Key.DirectionUp -> {
+                        viewModel.setVolume(((viewModel.player.volume * 100).toInt()) + 5)
+                        true
+                    }
+                    Key.DirectionDown -> {
+                        viewModel.setVolume(((viewModel.player.volume * 100).toInt()) - 5)
+                        true
+                    }
+                    Key.Menu, Key.MediaPlayPause -> {
+                        controlsVisible = true
+                        true
+                    }
+                    else -> false
+                }
+            },
+    ) {
         AndroidView(
             factory = { ctx ->
                 PlayerView(ctx).apply {
@@ -399,54 +436,91 @@ fun TvPlayerScreen(
                     useController = false
                     setShowNextButton(false)
                     setShowPreviousButton(false)
+                    setShutterBackgroundColor(android.graphics.Color.BLACK)
                 }
             },
-            update = { it.player = viewModel.player },
+            update = { view ->
+                view.player = viewModel.player
+                view.resizeMode = when (aspect) {
+                    "fill" -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                    "zoom" -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                    else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                }
+            },
+            onRelease = { it.player = null },
             modifier = Modifier.fillMaxSize(),
         )
 
-        Column(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .background(
-                    Brush.verticalGradient(
-                        0f to Color.Transparent,
-                        1f to Color(0xCC07080B),
+        if (controlsVisible) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .background(
+                        Brush.verticalGradient(
+                            0f to Color.Transparent,
+                            1f to Color(0xE6050608),
+                        )
                     )
+                    .padding(horizontal = 48.dp, vertical = 26.dp),
+            ) {
+                Text(
+                    title,
+                    color = NexusText,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.SemiBold,
                 )
-                .padding(horizontal = 48.dp, vertical = 22.dp),
-        ) {
-            Text(
-                if (directUrl != null) directUrl.substringAfterLast('/') else item.displayTitle,
-                color = NexusText,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Spacer(Modifier.height(12.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.focusRequester(focusRequester)) {
-                    TvButton(if (isPlaying) "Pause" else "Play") {
-                        viewModel.togglePlayPause()
+                Spacer(Modifier.height(6.dp))
+                val s = playerState
+                if (s != null) {
+                    val pos = s.positionSeconds
+                    val dur = s.durationSeconds
+                    Text(
+                        "${if (s.status == "playing") "▶ Playing" else "❚❚ Paused"}  ·  " +
+                            Format.position(pos) + if (dur > 0) " / ${Format.position(dur)}" else "" +
+                            "  ·  Vol ${s.volume}%" + if (s.speed != 1.0) "  ·  ${s.speed}x" else "",
+                        color = NexusAccent,
+                        fontSize = 14.sp,
+                    )
+                } else {
+                    Text(
+                        if (online != null) "Online · ${online.kind.uppercase()}" else "Starting playback…",
+                        color = NexusAccent,
+                        fontSize = 14.sp,
+                    )
+                }
+                Spacer(Modifier.height(14.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(Modifier.focusRequester(controlsFocus)) {
+                        TvButton("⏪ 10s") { viewModel.seekBy(-10.0); controlsVisible = true }
                     }
+                    TvButton(if (viewModel.player.isPlaying) "❚❚ Pause" else "▶ Play", primary = true) {
+                        viewModel.togglePlayPause()
+                        controlsVisible = true
+                    }
+                    TvButton("10s ⏩") { viewModel.seekBy(10.0); controlsVisible = true }
+                    if (item != null) {
+                        TvButton("Subtitles") { showSubtitles = true }
+                        TvButton("Audio") { showAudio = true }
+                    }
+                    if (item != null && item.nextEpisode != null) {
+                        TvButton("Next episode") { item.nextEpisode?.let(onNext) }
+                    }
+                    TvButton("Stop") { viewModel.stop() }
                 }
-                TvButton("Stop") { viewModel.stop() }
-                TvButton("⏮ 10s") { viewModel.seekBy(-10.0) }
-                TvButton("10s ⏭") { viewModel.seekBy(10.0) }
-                if (directUrl == null) {
-                    TvButton("Subtitles") { showSubtitles = true }
-                    TvButton("Audio") { showAudio = true }
+                if (errorText != null) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(errorText ?: "", color = Color(0xFFFF8A8A), fontSize = 13.sp)
                 }
-                TvButton("− Vol") { viewModel.setVolume(((viewModel.player.volume * 100).toInt() - 10).coerceAtLeast(0)) }
-                TvButton("+ Vol") { viewModel.setVolume(((viewModel.player.volume * 100).toInt() + 10).coerceAtMost(100)) }
-            }
-            if (errorText != null) {
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    errorText ?: "",
-                    color = Color(0xFFFF8A8A),
-                    fontSize = 13.sp,
-                    modifier = Modifier.width(920.dp),
+                    if (playerState == null || !controlsVisible) "" else
+                        "OK: play/pause · ◀ ▶: seek 10s · ▲ ▼: volume · MENU: show controls",
+                    color = NexusMuted,
+                    fontSize = 12.sp,
                 )
             }
         }
@@ -455,17 +529,30 @@ fun TvPlayerScreen(
     if (showSubtitles) {
         AlertDialog(
             onDismissRequest = { showSubtitles = false },
+            containerColor = io.nexus.cinema.core.NexusSurfaceHigh,
             confirmButton = {},
             title = { Text("Subtitles", color = NexusText) },
             text = {
                 Column {
-                    TvButton("Off") { viewModel.selectSubtitle(-1); showSubtitles = false }
-                    item.subtitles.forEachIndexed { index, track ->
+                    TvButton("Off") { viewModel.selectSubtitle(-1); showSubtitles = false; controlsVisible = true }
+                    item?.subtitles?.forEachIndexed { index, track ->
                         Spacer(Modifier.height(6.dp))
-                        TvButton("${track.language ?: "und"} · ${track.codec}") {
+                        TvButton(
+                            (if (track.external) "Online · " else if (track.embedded) "Embedded · " else "")
+                                + "${track.language ?: "und"} · ${track.codec ?: "sub"}"
+                        ) {
                             viewModel.selectSubtitle(index)
                             showSubtitles = false
+                            controlsVisible = true
                         }
+                    }
+                    if (item?.subtitles.isNullOrEmpty()) {
+                        Text(
+                            "No subtitles in this title. Add one from the phone app's title page.",
+                            color = NexusMuted,
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(top = 8.dp),
+                        )
                     }
                 }
             },
@@ -474,15 +561,17 @@ fun TvPlayerScreen(
     if (showAudio) {
         AlertDialog(
             onDismissRequest = { showAudio = false },
+            containerColor = io.nexus.cinema.core.NexusSurfaceHigh,
             confirmButton = {},
             title = { Text("Audio track", color = NexusText) },
             text = {
                 Column {
-                    item.audioTracks.forEachIndexed { index, track ->
+                    item?.audioTracks?.forEachIndexed { index, track ->
                         Spacer(Modifier.height(6.dp))
-                        TvButton("#${index + 1} ${track.language ?: "und"} · ${track.codec}") {
+                        TvButton("#${index + 1} ${track.language ?: "und"} · ${track.codec ?: "audio"}") {
                             viewModel.selectAudio(index)
                             showAudio = false
+                            controlsVisible = true
                         }
                     }
                 }

@@ -1,23 +1,30 @@
 package io.nexus.cinema.mobile.ui
 
-import io.nexus.cinema.core.absoluteStream
-import io.nexus.cinema.core.absoluteUrl
+import android.app.Activity
+import android.content.Context
+import android.content.pm.ActivityInfo
 import android.view.ViewGroup
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Slider
-import androidx.compose.material3.Surface
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -27,109 +34,148 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem as PlayerMediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
-import androidx.media3.common.TrackSelectionOverride
-import androidx.media3.common.Tracks
-import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.datasource.DefaultHttpDataSource
-import androidx.media3.datasource.HttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import io.nexus.cinema.core.CommandRequest
+import io.nexus.cinema.core.DeviceInfo
 import io.nexus.cinema.core.Format
 import io.nexus.cinema.core.MediaItem
 import io.nexus.cinema.core.NexusAccent
+import io.nexus.cinema.core.NexusDanger
 import io.nexus.cinema.core.NexusMuted
 import io.nexus.cinema.core.NexusText
+import io.nexus.cinema.core.absoluteStream
+import io.nexus.cinema.core.absoluteUrl
 import io.nexus.cinema.mobile.CinemaRuntime
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+
+/** A validated external stream sent to the player. */
+data class OnlinePlay(val url: String, val kind: String, val title: String)
 
 class PlayerViewModel(
     private val runtime: CinemaRuntime,
-    val item: MediaItem,
-    appContext: android.content.Context,
+    val item: MediaItem?,
+    val online: OnlinePlay?,
+    appContext: Context,
 ) : ViewModel() {
-    private val context: android.content.Context = appContext
+    private val context: Context = appContext
     val trackSelector = DefaultTrackSelector(context)
     val player: ExoPlayer = ExoPlayer.Builder(context)
         .setTrackSelector(trackSelector)
         .build()
-    private var sessionId: String? = null
     private val scope = kotlinx.coroutines.MainScope()
     private var lastSentPosition = -1.0
-    val error = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
-    val playing = kotlinx.coroutines.flow.MutableStateFlow(false)
+    private var transferred = false
+    val sessionIdState = MutableStateFlow<String?>(null)
+    val errorState = MutableStateFlow<String?>(null)
+    var aspect by mutableStateOf("fit")
+        private set
+    var speed by mutableStateOf(1.0)
+        private set
 
     init {
-        player.addListener(object : Player.Listener {
-            override fun onIsPlayingChanged(isPlaying: Boolean) {
-                playing.value = isPlaying
-            }
-
-            override fun onPlayerError(exception: PlaybackException) {
-                error.value = describePlaybackError(exception)
-            }
-        })
         val dataSourceFactory = DefaultHttpDataSource.Factory()
-            .setDefaultRequestProperties(runtime.api.authHeaders)
-            .setAllowCrossProtocolRedirects(true)
-        val subtitles = item.subtitles.filter { !it.embedded }.map { track ->
-            androidx.media3.common.MediaItem.SubtitleConfiguration.Builder(
-                android.net.Uri.parse(track.absoluteUrl(runtime.baseUrl))
+            .setDefaultRequestProperties(
+                if (online != null) emptyMap() else runtime.api.authHeaders
             )
-                .setMimeType(
-                    when (track.codec) {
-                        "webvtt" -> androidx.media3.common.MimeTypes.TEXT_VTT
-                        "ass", "ssa" -> androidx.media3.common.MimeTypes.TEXT_SSA
-                        else -> androidx.media3.common.MimeTypes.APPLICATION_SUBRIP
-                    }
+            .setAllowCrossProtocolRedirects(true)
+        val mediaItemBuilder: PlayerMediaItem.Builder
+        if (item != null) {
+            val subtitles = item.subtitles.filter { !it.embedded && !it.url.isNullOrBlank() }.map { track ->
+                PlayerMediaItem.SubtitleConfiguration.Builder(
+                    android.net.Uri.parse(track.absoluteUrl(runtime.baseUrl))
                 )
-                .setLanguage(track.language ?: "und")
-                .setSelectionFlags(0)
-                .build()
+                    .setMimeType(
+                        when (track.codec?.lowercase()) {
+                            "webvtt" -> MimeTypes.TEXT_VTT
+                            "ass", "ssa" -> MimeTypes.TEXT_SSA
+                            else -> MimeTypes.APPLICATION_SUBRIP
+                        }
+                    )
+                    .setLanguage(track.language ?: "und")
+                    .setLabel(track.title ?: track.language ?: "Subtitle")
+                    .setSelectionFlags(0)
+                    .build()
+            }
+            mediaItemBuilder = PlayerMediaItem.Builder()
+                .setUri(item.absoluteStream(runtime.baseUrl))
+                .setSubtitleConfigurations(subtitles)
+            if (item.resumePositionSeconds > 1) {
+                player.seekTo((item.resumePositionSeconds * 1000).toLong())
+            }
+        } else {
+            val stream = online ?: OnlinePlay("", "direct", "Online stream")
+            mediaItemBuilder = PlayerMediaItem.Builder().setUri(stream.url)
+            when (stream.kind) {
+                "hls" -> mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+                "dash" -> mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
+            }
         }
-        val mediaItem = androidx.media3.common.MediaItem.Builder()
-            .setUri(item.absoluteStream(runtime.baseUrl))
-            .setSubtitleConfigurations(subtitles)
-            .build()
-        val mediaSource = ProgressiveMediaSource.Factory(dataSourceFactory)
-            .createMediaSource(mediaItem)
-
+        val mediaSource = DefaultMediaSourceFactory(dataSourceFactory)
+            .createMediaSource(mediaItemBuilder.build())
         player.setMediaSource(mediaSource)
         player.prepare()
-        if (item.resumePositionSeconds > 1) {
-            player.seekTo((item.resumePositionSeconds * 1000).toLong())
-        }
         player.playWhenReady = true
+
+        player.addListener(object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) {
+                errorState.value = "Playback error: ${error.errorCodeName}"
+            }
+        })
 
         scope.launch {
             runCatching {
-                val session = runtime.api.createSession(
-                    mediaId = item.id,
-                    deviceId = runtime.store.deviceId.ifBlank { null },
-                    positionSeconds = item.resumePositionSeconds,
-                )
-                sessionId = session.id
-            }
+                val session = if (item != null) {
+                    runtime.api.createSession(
+                        mediaId = item.id,
+                        deviceId = runtime.store.deviceId.ifBlank { null },
+                        positionSeconds = item.resumePositionSeconds,
+                    )
+                } else {
+                    val stream = online ?: OnlinePlay("", "direct", "Online stream")
+                    runtime.api.createOnlineSession(
+                        url = stream.url,
+                        kind = stream.kind,
+                        title = stream.title,
+                        deviceId = runtime.store.deviceId.ifBlank { null },
+                    )
+                }
+                sessionIdState.value = session.id
+            }.onFailure { errorState.value = it.message }
         }
         scope.launch {
             while (true) {
-                delay(10_000)
+                delay(5000)
                 syncPosition()
             }
         }
@@ -145,38 +191,66 @@ class PlayerViewModel(
         send("PAUSE", position = player.currentPosition / 1000.0)
     }
 
+    fun togglePlayPause() {
+        if (player.isPlaying) pause() else play()
+    }
+
     fun seekTo(positionSeconds: Double) {
-        player.seekTo((positionSeconds * 1000).toLong())
-        send("SEEK", position = positionSeconds)
+        val target = positionSeconds.coerceAtLeast(0.0)
+        player.seekTo((target * 1000).toLong())
+        send("SEEK", position = target)
     }
 
     fun seekBy(deltaSeconds: Double) {
-        seekTo(((player.currentPosition / 1000.0) + deltaSeconds).coerceAtLeast(0.0))
+        seekTo((player.currentPosition / 1000.0) + deltaSeconds)
     }
 
-    fun selectAudio(language: String?) {
+    fun selectAudio(index: Int) {
+        val track = item?.audioTracks?.getOrNull(index)
         val params = trackSelector.buildUponParameters()
-        if (language != null) params.setPreferredAudioLanguage(language)
+        if (track?.language != null) params.setPreferredAudioLanguage(track.language)
         trackSelector.parameters = params.build()
-        val index = item.audioTracks.indexOfFirst { it.language == language }.coerceAtLeast(0)
         send("SET_AUDIO_TRACK", audioIndex = index)
     }
 
     fun selectSubtitle(index: Int) {
-        val track = item.subtitles.getOrNull(index)
+        val track = item?.subtitles?.getOrNull(index)
         val params = trackSelector.buildUponParameters()
-        if (track != null && track.language != null) {
-            params.setPreferredTextLanguage(track.language)
+        if (index < 0 || track == null) {
+            params.setRendererDisabled(C.TRACK_TYPE_TEXT, true)
         } else {
-            params.setPreferredTextLanguage(null)
+            params.setRendererDisabled(C.TRACK_TYPE_TEXT, false)
+            track.language?.let { params.setPreferredTextLanguage(it) }
         }
         trackSelector.parameters = params.build()
         send("SET_SUBTITLE", subtitleIndex = index)
     }
 
-    fun setVolume(volume: Int) {
-        player.volume = volume / 100f
-        send("SET_VOLUME", volume = volume)
+    fun applySpeed(value: Double) {
+        speed = value
+        player.setPlaybackSpeed(value.toFloat())
+        send("SET_SPEED", speed = value)
+    }
+
+    fun applyAspect(value: String) {
+        aspect = value
+        send("SET_ASPECT", aspect = value)
+    }
+
+    fun setQuality(maxHeight: Int) {
+        val params = trackSelector.buildUponParameters()
+        when (maxHeight) {
+            480 -> params.setMaxVideoSize(854, 480)
+            720 -> params.setMaxVideoSize(1280, 720)
+            1080 -> params.setMaxVideoSize(1920, 1080)
+            else -> params.setMaxVideoSize(3840, 2160)
+        }
+        trackSelector.parameters = params.build()
+    }
+
+    fun markTransferred() {
+        transferred = true
+        player.pause()
     }
 
     private fun syncPosition() {
@@ -184,24 +258,21 @@ class PlayerViewModel(
         val position = player.currentPosition / 1000.0
         if (kotlin.math.abs(position - lastSentPosition) < 5) return
         lastSentPosition = position
+        // PROGRESS keeps the server position fresh without touching the
+        // status or polluting the watch history / audit trail.
         send("PROGRESS", position = position)
     }
 
-    private fun describePlaybackError(exception: PlaybackException): String {
-        val cause = exception.cause
-        val detail = when (cause) {
-            is HttpDataSource.InvalidResponseCodeException ->
-                "the server answered HTTP ${cause.responseCode}"
-            is HttpDataSource.HttpDataSourceException ->
-                cause.message ?: "network connection failed"
-            else -> cause?.message ?: exception.errorCodeName
-        }
-        return "Playback error — ${exception.errorCodeName}: ${detail.take(180)}"
-    }
-
-    private fun send(command: String, position: Double? = null, volume: Int? = null,
-                     subtitleIndex: Int? = null, audioIndex: Int? = null) {
-        val id = sessionId ?: return
+    private fun send(
+        command: String,
+        position: Double? = null,
+        volume: Int? = null,
+        subtitleIndex: Int? = null,
+        audioIndex: Int? = null,
+        speed: Double? = null,
+        aspect: String? = null,
+    ) {
+        val id = sessionIdState.value ?: return
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
             runCatching {
                 runtime.api.command(
@@ -212,6 +283,8 @@ class PlayerViewModel(
                         volume = volume,
                         subtitleIndex = subtitleIndex,
                         audioIndex = audioIndex,
+                        speed = speed,
+                        aspect = aspect,
                     )
                 )
             }
@@ -219,9 +292,11 @@ class PlayerViewModel(
     }
 
     override fun onCleared() {
-        sessionId?.let { id ->
-            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-                runCatching { runtime.api.stopSession(id) }
+        if (!transferred) {
+            sessionIdState.value?.let { id ->
+                kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                    runCatching { runtime.api.stopSession(id) }
+                }
             }
         }
         player.release()
@@ -232,171 +307,470 @@ class PlayerViewModel(
 @Composable
 fun PlayerScreen(
     runtime: CinemaRuntime,
-    item: MediaItem,
+    item: MediaItem?,
+    online: OnlinePlay? = null,
     onExit: () -> Unit,
+    onNext: (MediaItem) -> Unit,
+    onSentToTv: (String) -> Unit,
 ) {
     val context = LocalContext.current
+    val activity = context as? Activity
     val viewModel: PlayerViewModel = viewModel(
-        key = "player-${item.id}",
+        key = "player-${item?.id ?: online?.url?.hashCode() ?: 0}",
         factory = object : androidx.lifecycle.ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T =
-                PlayerViewModel(runtime, item, context.applicationContext) as T
+                PlayerViewModel(runtime, item, online, context.applicationContext) as T
         },
     )
-    val apiError by viewModel.error.collectAsState()
-    val isPlaying by viewModel.playing.collectAsState()
-    var showSubtitles by remember { mutableStateOf(false) }
-    var showAudio by remember { mutableStateOf(false) }
-    var volume by remember { mutableStateOf(1f) }
-    var showControls by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    var controlsVisible by remember { mutableStateOf(true) }
+    var position by remember { mutableStateOf(0L) }
+    var duration by remember { mutableStateOf(0L) }
+    var playing by remember { mutableStateOf(true) }
+    var dragging by remember { mutableStateOf(false) }
+    var dragValue by remember { mutableStateOf(0f) }
+    var dialog by remember { mutableStateOf<String?>(null) }
+    var devices by remember { mutableStateOf<List<DeviceInfo>>(emptyList()) }
+    var showTvPicker by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf<String?>(null) }
+    var landscape by remember { mutableStateOf(false) }
+    val error by viewModel.errorState.collectAsState()
 
+    val title = when {
+        item != null && item.kind == "episode" -> item.episodeLabel
+        item != null -> item.displayTitle
+        else -> online?.title?.ifBlank { "Online stream" } ?: "Online stream"
+    }
+
+    // Immersive full-screen playback: hide the system bars while the player is open.
     DisposableEffect(Unit) {
+        val window = activity?.window
+        val controller = window?.let { WindowCompat.getInsetsController(it, it.decorView) }
+        controller?.hide(WindowInsetsCompat.Type.systemBars())
+        controller?.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        onDispose {
+            controller?.show(WindowInsetsCompat.Type.systemBars())
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+    }
+
+    DisposableEffect(landscape) {
+        activity?.requestedOrientation = if (landscape) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        }
         onDispose { }
     }
 
-    Column(
+    LaunchedEffect(Unit) {
+        runCatching { runtime.api.devices() }.onSuccess { devices = it.devices }
+    }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            position = viewModel.player.currentPosition.coerceAtLeast(0L)
+            val d = viewModel.player.duration
+            duration = if (d > 0) d else 0L
+            playing = viewModel.player.isPlaying
+            delay(500)
+        }
+    }
+
+    // Controls fade away while the video plays.
+    LaunchedEffect(controlsVisible, playing, dialog, showTvPicker) {
+        if (controlsVisible && playing && dialog == null && !showTvPicker) {
+            delay(3500)
+            controlsVisible = false
+        }
+    }
+
+    BackHandler {
+        if (controlsVisible && dialog == null) onExit() else controlsVisible = true
+    }
+
+    fun sendToTv(deviceId: String) {
+        val sessionId = viewModel.sessionIdState.value
+        if (sessionId == null) {
+            message = "The playback session is still starting. Try again in a moment."
+            return
+        }
+        scope.launch {
+            try {
+                runtime.api.transferSession(sessionId, deviceId)
+                viewModel.markTransferred()
+                showTvPicker = false
+                onSentToTv(deviceId)
+            } catch (e: Exception) {
+                message = e.message ?: "Could not move playback to the TV"
+            }
+        }
+    }
+
+    val aspectMode = viewModel.aspect
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState()),
+            .background(Color.Black)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) { controlsVisible = !controlsVisible },
     ) {
         AndroidView(
             factory = { ctx ->
                 PlayerView(ctx).apply {
                     layoutParams = ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
                     )
-                    useController = true
+                    useController = false
                     setShowNextButton(false)
                     setShowPreviousButton(false)
+                    setShutterBackgroundColor(android.graphics.Color.BLACK)
                 }
             },
-            update = { it.player = viewModel.player },
-            modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(16f / 9f),
+            update = { view ->
+                view.player = viewModel.player
+                view.resizeMode = when (aspectMode) {
+                    "fill" -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                    "zoom" -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                    else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                }
+            },
+            onRelease = { it.player = null },
+            modifier = Modifier.fillMaxSize(),
         )
 
-        Text(
-            item.displayTitle + if (isPlaying) "  ▶" else "  ‖",
-            color = NexusText,
-            fontSize = 16.sp,
-            fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(16.dp),
+        if (controlsVisible) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            0f to Color(0xB3000000),
+                            0.28f to Color(0x22000000),
+                            0.7f to Color(0x22000000),
+                            1f to Color(0xCC000000),
+                        )
+                    )
+            )
+
+            // Top bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(Color(0x66000000))
+                        .clickable { onExit() },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("←", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        title,
+                        color = Color.White,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (item?.genres?.isNotEmpty() == true || online != null) {
+                        Text(
+                            if (online != null) "Online · ${online.kind.uppercase()}"
+                            else item?.genres?.take(2)?.joinToString(" · ") { it.replaceFirstChar { c -> c.uppercase() } }.orEmpty(),
+                            color = Color(0xCCFFFFFF),
+                            fontSize = 11.sp,
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(Color(0x66000000))
+                        .clickable {
+                            if (devices.none { it.kind == "tv" && it.status == "approved" }) {
+                                message = "No paired TV is available. Pair a TV from the TV tab."
+                            } else {
+                                showTvPicker = true
+                            }
+                        }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Text("▣ Play on TV", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+
+            // Center controls
+            Row(
+                modifier = Modifier.align(Alignment.Center),
+                horizontalArrangement = Arrangement.spacedBy(26.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CircleControl("−10") { viewModel.seekBy(-10.0); controlsVisible = true }
+                Box(
+                    modifier = Modifier
+                        .size(66.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xCCFFFFFF))
+                        .clickable { viewModel.togglePlayPause(); controlsVisible = true },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        if (playing) "❚❚" else "▶",
+                        color = Color(0xFF050608),
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                CircleControl("+10") { viewModel.seekBy(10.0); controlsVisible = true }
+            }
+
+            // Bottom controls
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+            ) {
+                if (message != null || error != null) {
+                    Text(
+                        message ?: error ?: "",
+                        color = if (error != null) NexusDanger else NexusAccent,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(bottom = 4.dp),
+                    )
+                }
+                val total = duration
+                val shown = if (dragging) dragValue else position.toFloat()
+                Slider(
+                    value = shown.coerceIn(0f, total.coerceAtLeast(1L).toFloat()),
+                    onValueChange = {
+                        dragging = true
+                        dragValue = it
+                        controlsVisible = true
+                    },
+                    onValueChangeFinished = {
+                        viewModel.seekTo(dragValue / 1000.0)
+                        dragging = false
+                    },
+                    valueRange = 0f..total.coerceAtLeast(1L).toFloat(),
+                    colors = SliderDefaults.colors(
+                        thumbColor = NexusAccent,
+                        activeTrackColor = NexusAccent,
+                        inactiveTrackColor = Color(0x55FFFFFF),
+                    ),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val shownMs = shown.toLong()
+                    Text(
+                        Format.position(shownMs / 1000.0),
+                        color = Color.White,
+                        fontSize = 11.sp,
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        "-" + Format.position((total - shownMs).coerceAtLeast(0L) / 1000.0),
+                        color = Color(0xCCFFFFFF),
+                        fontSize = 11.sp,
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OverlayButton("CC") { dialog = "subtitles" }
+                    OverlayButton("Audio") { dialog = "audio" }
+                    OverlayButton("${trimSpeed(viewModel.speed)}x") { dialog = "speed" }
+                    OverlayButton("Aspect") { dialog = "aspect" }
+                    if (item != null) OverlayButton("Quality") { dialog = "quality" }
+                    OverlayButton("Rotate") { landscape = !landscape; controlsVisible = true }
+                    if (item != null && item.nextEpisode != null) {
+                        OverlayButton("Next ▸") { item.nextEpisode?.let(onNext) }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showTvPicker) {
+        val approved = devices.filter { it.kind == "tv" && it.status == "approved" }
+        AlertDialog(
+            onDismissRequest = { showTvPicker = false },
+            containerColor = io.nexus.cinema.core.NexusSurfaceHigh,
+            confirmButton = {},
+            title = { Text("Play on TV", color = NexusText) },
+            text = {
+                Column {
+                    Text(
+                        "Playback moves to the TV at the current position. This phone becomes the remote.",
+                        color = NexusMuted,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                        modifier = Modifier.padding(bottom = 8.dp),
+                    )
+                    approved.forEach { device ->
+                        Text(
+                            device.name.ifBlank { "Android TV" },
+                            color = NexusText,
+                            fontSize = 14.sp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { sendToTv(device.id) }
+                                .padding(vertical = 10.dp),
+                        )
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showTvPicker = false }) { Text("Cancel", color = NexusMuted) }
+            },
         )
-        if (apiError != null) {
-            Text(
-                apiError ?: "",
-                color = androidx.compose.material3.MaterialTheme.colorScheme.error,
-                fontSize = 12.sp,
-                lineHeight = 16.sp,
-                modifier = Modifier.padding(horizontal = 16.dp),
+    }
+
+    when (dialog) {
+        "subtitles" -> {
+            val tracks = item?.subtitles.orEmpty()
+            OptionDialog(
+                title = "Subtitles",
+                options = buildList {
+                    add("Off" to { viewModel.selectSubtitle(-1) })
+                    tracks.forEachIndexed { index, track ->
+                        val label = (if (track.external) "Online · " else if (track.embedded) "Embedded · " else "") +
+                            "${track.language ?: "und"} · ${track.codec ?: "sub"}" +
+                            (track.title?.let { " · $it" } ?: "")
+                        add(label to { viewModel.selectSubtitle(index) })
+                    }
+                },
+                emptyText = "No subtitles in this file. Open the title page and use Find online.",
+                onDismiss = { dialog = null },
             )
         }
-
-        Row(
-            modifier = Modifier.padding(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            NexusAccentButton("−10s") { viewModel.seekBy(-10.0) }
-            NexusAccentButton("+10s") { viewModel.seekBy(10.0) }
-            NexusAccentButton("Subtitles") { showSubtitles = true }
-            NexusAccentButton("Audio") { showAudio = true }
+        "audio" -> {
+            val tracks = item?.audioTracks.orEmpty()
+            OptionDialog(
+                title = "Audio track",
+                options = tracks.mapIndexed { index, track ->
+                    val label = "#${index + 1} ${track.language ?: "und"} · ${track.codec ?: "audio"}" +
+                        (track.channels?.let { " · ${it}ch" } ?: "") +
+                        (track.title?.takeIf { it.isNotBlank() }?.let { " · $it" } ?: "")
+                    label to { viewModel.selectAudio(index) }
+                },
+                emptyText = "No audio track list is available.",
+                onDismiss = { dialog = null },
+            )
         }
-
-        Spacer(Modifier.height(14.dp))
-        Text(
-            "Volume",
-            color = NexusMuted,
-            fontSize = 11.sp,
-            modifier = Modifier.padding(horizontal = 16.dp),
-        )
-        Slider(
-            value = volume.coerceIn(0f, 1f),
-            onValueChange = {
-                volume = it.coerceIn(0f, 1f)
-                viewModel.setVolume((volume * 100).toInt())
+        "speed" -> OptionDialog(
+            title = "Playback speed",
+            options = listOf(0.5, 0.75, 1.0, 1.25, 1.5, 2.0).map { s ->
+                "${trimSpeed(s)}x" to { viewModel.applySpeed(s) }
             },
-            modifier = Modifier.padding(horizontal = 16.dp),
+            onDismiss = { dialog = null },
         )
-
-        Spacer(Modifier.height(8.dp))
-        Text(
-            "Playback history is saved on the server. Use the TV tab to send this title to a television.",
-            color = NexusMuted,
-            fontSize = 11.sp,
-            lineHeight = 16.sp,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+        "aspect" -> OptionDialog(
+            title = "Aspect ratio",
+            options = listOf(
+                "Fit (letterbox)" to { viewModel.applyAspect("fit") },
+                "Stretch (fill screen)" to { viewModel.applyAspect("fill") },
+                "Zoom (crop to fill)" to { viewModel.applyAspect("zoom") },
+            ),
+            onDismiss = { dialog = null },
         )
-        TextButton(onClick = onExit, modifier = Modifier.padding(horizontal = 8.dp)) {
-            Text("Close player", color = NexusAccent)
-        }
-    }
-
-    if (showSubtitles) {
-        AlertDialog(
-            onDismissRequest = { showSubtitles = false },
-            confirmButton = {
-                TextButton(onClick = { showSubtitles = false }) { Text("Close", color = NexusMuted) }
-            },
-            title = { Text("Subtitles", color = NexusText) },
-            text = {
-                Column {
-                    TextButton(onClick = { viewModel.selectSubtitle(-1); showSubtitles = false }) {
-                        Text("Off", color = NexusText)
-                    }
-                    item.subtitles.forEachIndexed { index, track ->
-                        TextButton(onClick = { viewModel.selectSubtitle(index); showSubtitles = false }) {
-                            Text(
-                                "${track.language ?: "und"} · ${track.codec}" +
-                                    if (track.embedded) " · embedded" else " · sidecar",
-                                color = NexusText,
-                            )
-                        }
-                    }
-                }
-            },
+        "quality" -> OptionDialog(
+            title = "Video quality",
+            options = listOf(
+                "Auto (best available)" to { viewModel.setQuality(0) },
+                "1080p" to { viewModel.setQuality(1080) },
+                "720p" to { viewModel.setQuality(720) },
+                "480p" to { viewModel.setQuality(480) },
+            ),
+            emptyText = "Local files have one video track, so the decoder uses its original quality.",
+            onDismiss = { dialog = null },
         )
     }
+}
 
-    if (showAudio) {
-        AlertDialog(
-            onDismissRequest = { showAudio = false },
-            confirmButton = {
-                TextButton(onClick = { showAudio = false }) { Text("Close", color = NexusMuted) }
-            },
-            title = { Text("Audio track", color = NexusText) },
-            text = {
-                Column {
-                    item.audioTracks.forEachIndexed { index, track ->
-                        TextButton(onClick = { viewModel.selectAudio(track.language); showAudio = false }) {
-                            Text(
-                                "#${index + 1} ${track.language ?: "und"} · ${track.codec}" +
-                                    (track.channels?.let { " · ${it}ch" } ?: ""),
-                                color = NexusText,
-                            )
-                        }
-                    }
-                }
-            },
-        )
+private fun trimSpeed(value: Double): String =
+    if (value == value.toLong().toDouble()) value.toLong().toString() else value.toString()
+
+@Composable
+private fun CircleControl(label: String, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(50.dp)
+            .clip(CircleShape)
+            .background(Color(0x66000000))
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(label, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
     }
 }
 
 @Composable
-private fun NexusAccentButton(text: String, onClick: () -> Unit) {
-    Surface(
-        onClick = onClick,
-        shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp),
-        color = Color(0xFF11141B),
-        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF243040)),
+private fun OverlayButton(label: String, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color(0x55000000))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
     ) {
-        Text(
-            text,
-            color = NexusText,
-            fontSize = 12.sp,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-        )
+        Text(label, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
     }
 }
+
+@Composable
+private fun OptionDialog(
+    title: String,
+    options: List<Pair<String, () -> Unit>>,
+    onDismiss: () -> Unit,
+    emptyText: String = "Nothing to choose here.",
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = io.nexus.cinema.core.NexusSurfaceHigh,
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close", color = NexusMuted) } },
+        title = { Text(title, color = NexusText, fontWeight = FontWeight.SemiBold) },
+        text = {
+            Column {
+                if (options.isEmpty()) {
+                    Text(emptyText, color = NexusMuted, fontSize = 12.sp, lineHeight = 17.sp)
+                }
+                options.forEach { (label, action) ->
+                    Text(
+                        label,
+                        color = NexusText,
+                        fontSize = 13.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                action()
+                                onDismiss()
+                            }
+                            .padding(vertical = 10.dp),
+                    )
+                }
+            }
+        },
+    )
+}
+

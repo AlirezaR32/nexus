@@ -10,10 +10,12 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import io.nexus.cinema.core.MediaItem
 import io.nexus.cinema.core.PrefsTokenStore
+import io.nexus.cinema.core.SessionState
 import io.nexus.cinema.core.WsEvent
 import io.nexus.cinema.tv.ui.TvAuthScreen
 import io.nexus.cinema.tv.ui.TvDetailScreen
 import io.nexus.cinema.tv.ui.TvLibraryScreen
+import io.nexus.cinema.tv.ui.TvOnlinePlay
 import io.nexus.cinema.tv.ui.TvPairingScreen
 import io.nexus.cinema.tv.ui.TvPlayerScreen
 import io.nexus.cinema.tv.ui.TvServerSetupScreen
@@ -25,8 +27,11 @@ sealed class TvScreen {
     data class Pairing(val deviceId: String, val code: String?) : TvScreen()
     data object Library : TvScreen()
     data class Detail(val item: MediaItem) : TvScreen()
-    data class Player(val item: MediaItem, val startAt: Double = 0.0) : TvScreen()
-    data class PlayerUrl(val url: String) : TvScreen()
+    data class Player(
+        val item: MediaItem?,
+        val online: TvOnlinePlay? = null,
+        val hint: SessionState? = null,
+    ) : TvScreen()
 }
 
 @Composable
@@ -59,33 +64,31 @@ fun TvRoot(store: PrefsTokenStore, onChange: () -> Unit) {
         }
     }
 
-    // Global playback watcher: when another device (phone or web) starts or
-    // pauses a session ON THIS TV, open the player and follow it. Without this
-    // the TV only listened while a player was already open for that exact item,
-    // so "Play on TV" from the phone appeared to do nothing.
-    LaunchedEffect(runtime, token) {
+    // Receive playback sessions started by the phone or another device:
+    // a transferred film opens the player on this TV without touching the phone stream.
+    LaunchedEffect(token) {
         if (token.isBlank()) return@LaunchedEffect
         runtime.ws.events.collect { event ->
             if (event !is WsEvent.Playback) return@collect
-            val origin = event.originDeviceId ?: return@collect
             val session = event.session
-            if (origin == store.deviceId) return@collect
-            if (session.deviceId != store.deviceId) return@collect
-            when (session.status) {
-                "playing", "paused" -> {
-                    val current = screen
-                    if (current is TvScreen.Library || current is TvScreen.Detail) {
-                        runCatching { runtime.api.media(session.mediaId) }
-                            .onSuccess { media ->
-                                screen = TvScreen.Player(media, session.positionSeconds)
-                            }
-                    }
-                }
-                "stopped", "ended" -> {
-                    val current = screen
-                    if (current is TvScreen.Player && current.item.id == session.mediaId) {
-                        screen = TvScreen.Detail(current.item)
-                    }
+            val self = store.deviceId
+            if (session.deviceId != self) return@collect
+            if (session.status != "playing" && session.status != "paused") return@collect
+            val fromOther = event.originDeviceId != null && event.originDeviceId != self
+            if (!fromOther) return@collect
+            val alreadyHere = (screen as? TvScreen.Player)?.hint?.id == session.id && session.revision <= ((screen as? TvScreen.Player)?.hint?.revision ?: 0L)
+            if (alreadyHere) return@collect
+            val onlineStream = session.online
+            if (onlineStream != null && onlineStream.url.isNotBlank()) {
+                screen = TvScreen.Player(
+                    item = null,
+                    online = TvOnlinePlay(onlineStream.url, onlineStream.kind, onlineStream.title),
+                    hint = session,
+                )
+            } else if (session.mediaId > 0) {
+                val item = runCatching { runtime.api.media(session.mediaId) }.getOrNull()
+                if (item != null) {
+                    screen = TvScreen.Player(item = item, hint = session)
                 }
             }
         }
@@ -103,8 +106,7 @@ fun TvRoot(store: PrefsTokenStore, onChange: () -> Unit) {
     BackHandler(enabled = screen !is TvScreen.Server && screen !is TvScreen.Auth) {
         screen = when (val s = screen) {
             is TvScreen.Detail -> TvScreen.Library
-            is TvScreen.Player -> TvScreen.Detail(s.item)
-            is TvScreen.PlayerUrl -> TvScreen.Library
+            is TvScreen.Player -> if (s.item != null) TvScreen.Detail(s.item) else TvScreen.Library
             is TvScreen.Pairing -> TvScreen.Auth
             else -> TvScreen.Library
         }
@@ -143,25 +145,24 @@ fun TvRoot(store: PrefsTokenStore, onChange: () -> Unit) {
             runtime = runtime,
             onOpen = { screen = TvScreen.Detail(it) },
             onLogout = ::logout,
-            onPlayUrl = { url -> screen = TvScreen.PlayerUrl(url) },
         )
         is TvScreen.Detail -> TvDetailScreen(
             runtime = runtime,
             item = s.item,
             onBack = { screen = TvScreen.Library },
-            onPlay = { screen = TvScreen.Player(it) },
+            onPlay = { screen = TvScreen.Player(item = it) },
+            onOpenItem = { screen = TvScreen.Detail(it) },
         )
         is TvScreen.Player -> TvPlayerScreen(
             runtime = runtime,
             item = s.item,
-            startAt = s.startAt,
-            onExit = { screen = TvScreen.Detail(s.item) },
-        )
-        is TvScreen.PlayerUrl -> TvPlayerScreen(
-            runtime = runtime,
-            item = MediaItem(id = -1, title = s.url.substringAfterLast('/')),
-            directUrl = s.url,
-            onExit = { screen = TvScreen.Library },
+            online = s.online,
+            hint = s.hint,
+            key = s.hint?.id ?: "player-${s.item?.id ?: s.online?.url?.hashCode() ?: 0}",
+            onExit = {
+                screen = if (s.item != null) TvScreen.Detail(s.item) else TvScreen.Library
+            },
+            onNext = { screen = TvScreen.Player(item = it) },
         )
     }
 }

@@ -20,6 +20,13 @@ data class PlayerState(
     val revision: Long,
     val originDeviceId: String? = null,
     val media: SessionMedia? = null,
+    val speed: Double = 1.0,
+    val aspect: String = "fit",
+    val nextMediaId: Int? = null,
+    val onlineUrl: String = "",
+    val onlineKind: String = "",
+    val onlineTitle: String = "",
+    val transferFrom: String? = null,
 )
 
 object PlaybackReducer {
@@ -39,6 +46,13 @@ object PlaybackReducer {
             revision = incoming.revision,
             originDeviceId = originDeviceId,
             media = incoming.media,
+            speed = incoming.speed,
+            aspect = incoming.aspect,
+            nextMediaId = incoming.nextMediaId,
+            onlineUrl = incoming.online?.url ?: "",
+            onlineKind = incoming.online?.kind ?: "",
+            onlineTitle = incoming.online?.title ?: "",
+            transferFrom = incoming.transferFrom ?: originDeviceId,
         )
     }
 

@@ -44,6 +44,16 @@ _ADDITIVE_COLUMNS = [
     ("providers", "health", "VARCHAR(16) DEFAULT 'unknown'"),
     ("providers", "health_detail", "VARCHAR(256) DEFAULT ''"),
     ("providers", "checked_at", "DATETIME"),
+    # Cinema v1.2 additions (metadata, external subtitles, online sessions)
+    ("cinema_media", "countries", "VARCHAR(256) DEFAULT ''"),
+    ("cinema_media", "director", "VARCHAR(256) DEFAULT ''"),
+    ("cinema_media", "cast_json", "TEXT DEFAULT '[]'"),
+    ("cinema_sessions", "speed", "FLOAT DEFAULT 1.0"),
+    ("cinema_sessions", "aspect", "VARCHAR(16) DEFAULT 'fit'"),
+    ("cinema_sessions", "online_url", "TEXT DEFAULT ''"),
+    ("cinema_sessions", "online_kind", "VARCHAR(16) DEFAULT ''"),
+    ("cinema_sessions", "online_title", "VARCHAR(256) DEFAULT ''"),
+    ("cinema_sessions", "transfer_from", "VARCHAR(64) DEFAULT ''"),
 ]
 
 def _migrate(conn) -> None:

@@ -28,6 +28,7 @@ class CinemaApi(
         ignoreUnknownKeys = true
         coerceInputValues = true
         isLenient = true
+        encodeDefaults = false
     }
     private val http = client.newBuilder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -75,23 +76,80 @@ class CinemaApi(
     suspend fun library(
         query: String = "",
         genre: String = "",
+        kind: String = "",
         year: Int? = null,
+        country: String = "",
+        director: String = "",
+        actor: String = "",
+        favorite: Boolean = false,
         sort: String = "title",
+        order: String = "",
         limit: Int = 60,
         offset: Int = 0,
     ): LibraryResponse = get(
         config.libraryUrl + buildQuery(
-            "q" to query,
-            "genre" to genre,
+            "q" to query.takeIf { it.isNotBlank() },
+            "genre" to genre.takeIf { it.isNotBlank() },
+            "kind" to kind.takeIf { it.isNotBlank() },
             "year" to year?.toString(),
+            "country" to country.takeIf { it.isNotBlank() },
+            "director" to director.takeIf { it.isNotBlank() },
+            "actor" to actor.takeIf { it.isNotBlank() },
+            "favorite" to if (favorite) "true" else null,
             "sort" to sort,
+            "order" to order.takeIf { it.isNotBlank() },
             "limit" to limit.toString(),
             "offset" to offset.toString(),
         )
     )
 
+    suspend fun home(): HomeResponse =
+        get("${config.httpBase}/api/cinema/v1/home")
+
     suspend fun media(mediaId: Int): MediaItem =
         get("${config.httpBase}/api/cinema/v1/media/$mediaId")
+
+    suspend fun setFavorite(mediaId: Int, favorite: Boolean): OkResponse =
+        if (favorite) {
+            post("${config.httpBase}/api/cinema/v1/media/$mediaId/favorite", FavoriteRequest(true))
+        } else {
+            delete("${config.httpBase}/api/cinema/v1/media/$mediaId/favorite")
+        }
+
+    suspend fun subtitleSearch(
+        mediaId: Int? = null,
+        query: String = "",
+        year: Int? = null,
+        imdbId: String = "",
+        languages: String = "fa,en",
+    ): SubtitleSearchResponse = get(
+        "${config.httpBase}/api/cinema/v1/subtitles/search" + buildQuery(
+            "media_id" to mediaId?.toString(),
+            "q" to query.takeIf { it.isNotBlank() },
+            "year" to year?.toString(),
+            "imdb_id" to imdbId.takeIf { it.isNotBlank() },
+            "languages" to languages,
+        )
+    )
+
+    suspend fun selectSubtitle(mediaId: Int, request: SubtitleSelectRequest): MediaItem =
+        post("${config.httpBase}/api/cinema/v1/media/$mediaId/subtitles/select", request)
+
+    suspend fun explorerCheck(url: String, title: String = ""): ExplorerInfo =
+        post("${config.httpBase}/api/cinema/v1/explorer/check", LinkRequest(url.trim(), title))
+
+    suspend fun explorerLinks(): ExplorerLinksResponse =
+        get("${config.httpBase}/api/cinema/v1/explorer/links")
+
+    suspend fun explorerFavorite(linkId: Int, favorite: Boolean): OkResponse =
+        post("${config.httpBase}/api/cinema/v1/explorer/links/$linkId/favorite", FavoriteRequest(favorite))
+
+    suspend fun explorerDelete(linkId: Int): OkResponse =
+        delete("${config.httpBase}/api/cinema/v1/explorer/links/$linkId")
+
+    suspend fun sendOnline(url: String, title: String, deviceId: String): SessionState =
+        post("${config.httpBase}/api/cinema/v1/explorer/send",
+            SendLinkRequest(url.trim(), title, deviceId))
 
     suspend fun sessions(): SessionsResponse = get(config.sessionsUrl)
 
@@ -103,6 +161,20 @@ class CinemaApi(
         config.sessionsUrl,
         CreateSessionRequest(mediaId, deviceId, positionSeconds),
     )
+
+    suspend fun createOnlineSession(
+        url: String,
+        kind: String,
+        title: String,
+        deviceId: String? = null,
+        positionSeconds: Double = 0.0,
+    ): SessionState = post(
+        "${config.sessionsUrl}/online",
+        OnlineSessionRequest(url, kind, title, deviceId, positionSeconds),
+    )
+
+    suspend fun transferSession(sessionId: String, deviceId: String): SessionState =
+        post("${config.sessionsUrl}/$sessionId/transfer", TransferRequest(deviceId))
 
     suspend fun command(sessionId: String, request: CommandRequest): SessionState =
         post("${config.sessionsUrl}/$sessionId/command", request)
@@ -167,6 +239,15 @@ class CinemaApi(
         return execute(request, auth)
     }
 
+    private suspend inline fun <reified T> delete(url: String, auth: Boolean = true): T {
+        val request = Request.Builder()
+            .url(url)
+            .delete()
+            .apply { if (auth) authHeaders.forEach { (k, v) -> header(k, v) } }
+            .build()
+        return execute(request, auth)
+    }
+
     private suspend inline fun <reified T> execute(
         request: Request,
         auth: Boolean,
@@ -185,6 +266,10 @@ class CinemaApi(
         response.close()
         if (code !in 200..299) {
             throw CinemaApiException(code, errorMessage(text))
+        }
+        if (T::class == Unit::class) {
+            @Suppress("UNCHECKED_CAST")
+            return@withContext Unit as T
         }
         json.decodeFromString(text)
     }

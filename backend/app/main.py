@@ -14,6 +14,10 @@ from fastapi.staticfiles import StaticFiles
 
 from . import config, security
 from .adapters import system
+from .cinema import router_admin as cinema_admin
+from .cinema import router_client as cinema_client
+from .cinema import ws as cinema_ws
+from .cinema.notifier import notifier as cinema_notifier
 from .db import init_db
 from .routers import (admin, agents, ai, approvals, core, crush as crush_router, data,
                       downloads, logs, ops, providers, pty, sessions, terminal, vpn,
@@ -26,6 +30,7 @@ async def lifespan(_app: FastAPI):
     if note:
         print(f"[nexus] {note}")
     system.start_threads()
+    cinema_notifier.set_loop(asyncio.get_event_loop())
     app.state.ws_task = asyncio.get_event_loop().create_task(_ws_loop())
     yield
     task = getattr(app.state, "ws_task", None)
@@ -40,7 +45,9 @@ app = FastAPI(title="NEXUS", version=config.APP_VERSION, docs_url=None,
 
 for r in (core.router, ops.router, data.router, downloads.router, vpn.router, cinema.router, ai.router, terminal.router,
           agents.router, sessions.router, crush_router.router, providers.router,
-          approvals.router, logs.router, admin.router, pty.router):
+          approvals.router, logs.router, admin.router, pty.router,
+          cinema_client.public, cinema_client.router, cinema_admin.router,
+          cinema_admin.write, cinema_ws.router):
     app.include_router(r)
 
 

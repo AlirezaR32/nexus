@@ -285,13 +285,14 @@ def cinema_cover(body: CoverIn, request: Request):
 
 @router.get("/cover-file")
 def cinema_cover_file(path: str):
-    rp = files_adapter._resolve(path) if False else None
-    # simple safe read: only under COVER_DIR
+    # Only files inside the cover cache are served; resolve first so a sibling
+    # directory such as "covers_backup" cannot pass a string-prefix check.
     try:
         p = Path(path).resolve()
     except Exception:
         raise HTTPException(400, "bad path")
-    if not str(p).startswith(str(COVER_DIR.resolve())):
+    cover_root = COVER_DIR.resolve()
+    if not p.is_relative_to(cover_root):
         raise HTTPException(403, "outside cover dir")
     if not p.is_file():
         raise HTTPException(404, "not found")

@@ -59,15 +59,16 @@ def _migrate(conn) -> None:
 
 def init_db() -> None:
     from . import models  # noqa: F401
+    from .cinema import models as cinema_models  # noqa: F401  (registers cinema tables)
     Base.metadata.create_all(engine)
     with engine.begin() as conn:
         conn.execute(text("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)"))
         row = conn.execute(text("SELECT version FROM schema_version")).fetchone()
         if row is None:
-            conn.execute(text("INSERT INTO schema_version (version) VALUES (1)"))
+            conn.execute(text("INSERT INTO schema_version (version) VALUES (3)"))
         else:
             _migrate(conn)
-            conn.execute(text("UPDATE schema_version SET version = 2"))
+            conn.execute(text("UPDATE schema_version SET version = 3"))
 
 def new_token() -> str:
     return secrets.token_urlsafe(32)

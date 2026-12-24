@@ -143,6 +143,91 @@ def _detect_kind(url: str, content_type: str) -> str:
     return "direct"
 
 
+class UpstreamStream:
+    """An opened upstream media response that can be relayed chunk by chunk.
+
+    Owns the socket; `close()` must be called when the relay finishes. The
+    response object is the raw `http.client.HTTPResponse`, so reading it does
+    not buffer the whole file in memory.
+    """
+
+    def __init__(self, response, final_url: str, status: int, headers) -> None:
+        self._response = response
+        self.final_url = final_url
+        self.status = status
+        self.headers = headers
+
+    @property
+    def content_type(self) -> str:
+        return (self.headers.get("Content-Type") or "application/octet-stream").strip()
+
+    @property
+    def content_length(self) -> int:
+        try:
+            return int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return 0
+
+    @property
+    def accepts_ranges(self) -> bool:
+        return (self.headers.get("Accept-Ranges") or "").strip().lower() == "bytes"
+
+    def content_range(self) -> str:
+        return (self.headers.get("Content-Range") or "").strip()
+
+    def iter_chunks(self, size: int = 64 * 1024):
+        while True:
+            chunk = self._response.read(size)
+            if not chunk:
+                break
+            yield chunk
+
+    def close(self) -> None:
+        try:
+            self._response.close()
+        except Exception:
+            pass
+
+
+def open_stream(url: str, range_header: str | None = None,
+                timeout: float = 20) -> UpstreamStream:
+    """Open an upstream media URL for server-side relaying.
+
+    Every redirect hop is re-validated with the same SSRF rules as
+    `validate_url`, so a public-looking entry point cannot bounce the server
+    into reading a LAN or metadata address. Range headers pass through
+    untouched, which keeps seek/scrub working on proxied online sessions.
+    """
+    current = url
+    for _ in range(MAX_REDIRECTS + 1):
+        validate_url(current)
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Linux; Android 13) NEXUS-Cinema-Relay/1.3",
+            "Accept": "*/*",
+        }
+        if range_header:
+            headers["Range"] = range_header
+        req = urllib.request.Request(current, headers=headers)
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), _NoRedirect())
+        try:
+            resp = opener.open(req, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 303, 307, 308):
+                location = e.headers.get("Location") or ""
+                if not location:
+                    raise HTTPException(400, "Redirect without a target") from e
+                current = urllib.parse.urljoin(current, location)
+                continue
+            # HTTPError also carries 4xx/5xx bodies; relay those as-is so the
+            # player sees the real upstream status instead of a generic 502.
+            return UpstreamStream(e, current, e.code, e.headers)
+        except (urllib.error.URLError, OSError, socket.timeout) as e:
+            raise HTTPException(502, f"Stream source unreachable: {e}") from e
+        return UpstreamStream(resp, resp.geturl(), resp.status, resp.headers)
+    raise HTTPException(400, "Too many redirects")
+
+
 def check(url: str) -> dict:
     clean = validate_url(url)
     final, status, headers = _probe(clean, "HEAD")

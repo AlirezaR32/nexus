@@ -2,7 +2,7 @@
 import os
 from pathlib import Path
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 
 def _env(name: str, default: str) -> str:
     return os.environ.get(name, default).strip()
@@ -138,18 +138,35 @@ CINEMA_BACKDROP_DIR = DATA_DIR / "cinema" / "backdrops"
 CINEMA_HISTORY_MIN_POSITION_S = max(1, int(_env("NEXUS_CINEMA_HISTORY_MIN_POSITION_S", "30")))
 CINEMA_COMPLETED_PERCENT = min(100.0, max(50.0, float(_env("NEXUS_CINEMA_COMPLETED_PERCENT", "92"))))
 
-# Film2Media online catalog (search + post pages). The site is only used from
-# the admin panel; download links are handed to aria2, never fetched by NEXUS.
-FILM2MEDIA_BASE = _env("NEXUS_FILM2MEDIA_BASE", "https://www.f2mkadr.top").rstrip("/")
+# Film2Media online catalog (search, archive browsing, post pages). The catalog
+# feeds the apps' Online hub; download links are handed to aria2, never fetched
+# by NEXUS itself.
+FILM2MEDIA_BASE = _env("NEXUS_FILM2MEDIA_BASE", "https://f2mc.top").rstrip("/")
 FILM2MEDIA_MIRRORS = [m.rstrip("/") for m in _env(
     "NEXUS_FILM2MEDIA_MIRRORS",
-    "https://www.f2mkadr.top,https://www.myf2ms.top,https://myf2ms.top",
+    "https://f2mc.top,https://www.f2mkadr.top,https://www.myf2ms.top,https://myf2ms.top",
 ).split(",") if m.strip()]
 FILM2MEDIA_TIMEOUT_S = max(3, min(60, int(_env("NEXUS_FILM2MEDIA_TIMEOUT_S", "20"))))
 FILM2MEDIA_USER_AGENT = _env(
     "NEXUS_FILM2MEDIA_USER_AGENT",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+# Artwork auto-enrichment. After every scan, titles without poster art are
+# looked up on TMDB (when NEXUS_TMDB_API_KEY is set) and fall back to the
+# Film2Media catalog image, so a fresh library never shows blank covers.
+CINEMA_AUTO_ENRICH = _flag("NEXUS_CINEMA_AUTO_ENRICH", "1")
+CINEMA_ENRICH_FALLBACK_F2M = _flag("NEXUS_CINEMA_ENRICH_FALLBACK_F2M", "1")
+CINEMA_ENRICH_INTERVAL_S = max(0.2, float(_env("NEXUS_CINEMA_ENRICH_INTERVAL_S", "0.6")))
+
+# Persian music (Radio Javan public JSON API - no key required, reachable from
+# Iranian ISPs). Streams are HLS links resolved per track.
+MUSIC_API_BASE = _env("NEXUS_MUSIC_API_BASE", "https://rj-deskcloud.com/api2").rstrip("/")
+MUSIC_TIMEOUT_S = max(3, min(30, int(_env("NEXUS_MUSIC_TIMEOUT_S", "12"))))
+MUSIC_USER_AGENT = _env(
+    "NEXUS_MUSIC_USER_AGENT",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) RadioJavan/5.2.0 Chrome/130.0.6723.118 Electron/33.2.0 Safari/537.36")
 
 # Online subtitle providers. Keys live only on the server; the apps never see them.
 # OpenSubtitles (https://www.opensubtitles.com) and Subdl (https://subdl.com).

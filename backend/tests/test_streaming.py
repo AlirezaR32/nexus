@@ -132,11 +132,14 @@ def test_subtitle_out_of_range(stream_client, media_id, token):
     assert r.status_code == 404
 
 
-def test_poster_missing_is_404(stream_client, media_id, token):
+def test_poster_missing_is_placeholder(stream_client, media_id, token):
     r = stream_client.get(f"/api/cinema/v1/media/{media_id}/poster",
                           headers=_h(token))
-    # The fixture has no poster; a clean 404 is the contract.
-    assert r.status_code == 404
+    # Titles without artwork get a generated SVG placeholder, never a broken
+    # image or a raw 404.
+    assert r.status_code == 200
+    assert "image/svg" in r.headers.get("content-type", "")
+    assert b"<svg" in r.content
 
 
 def test_path_is_never_taken_from_the_client(stream_client, token, media_files):

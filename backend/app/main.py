@@ -19,9 +19,14 @@ from .cinema import router_client as cinema_client
 from .cinema import ws as cinema_ws
 from .cinema.notifier import notifier as cinema_notifier
 from .db import init_db
+from .telegram import service as telegram_service
+from .telegram.bot import get_bot
+from .telegram.monitor import monitor
+from .telegram.service import start_agent_worker
+from .telegram.vpnproxy import vpn_proxy
 from .routers import (admin, agents, ai, approvals, core, crush as crush_router, data,
                       downloads, logs, ops, providers, pty, sessions, terminal, vpn,
-                      cinema)
+                      cinema, telegram)
 
 @contextlib.asynccontextmanager
 async def lifespan(_app: FastAPI):
@@ -31,6 +36,12 @@ async def lifespan(_app: FastAPI):
         print(f"[nexus] {note}")
     system.start_threads()
     cinema_notifier.set_loop(asyncio.get_event_loop())
+    _vpn_port = (telegram_service.get_setting("telegram.vpn_proxy_port", "") or "").strip()
+    vpn_proxy.configure(telegram_service.get_setting("telegram.vpn_node", ""),
+                        int(_vpn_port) if _vpn_port.isdigit() else None)
+    start_agent_worker()
+    get_bot().start()
+    monitor.start()
     app.state.ws_task = asyncio.get_event_loop().create_task(_ws_loop())
     yield
     task = getattr(app.state, "ws_task", None)
@@ -47,7 +58,8 @@ for r in (core.router, ops.router, data.router, downloads.router, vpn.router, ci
           agents.router, sessions.router, crush_router.router, providers.router,
           approvals.router, logs.router, admin.router, pty.router,
           cinema_client.public, cinema_client.router, cinema_admin.router,
-          cinema_admin.write, cinema_ws.router):
+          cinema_admin.write, cinema_ws.router,
+          telegram.router, telegram.admin):
     app.include_router(r)
 
 

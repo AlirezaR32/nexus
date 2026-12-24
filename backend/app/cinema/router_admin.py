@@ -226,11 +226,19 @@ def online_download(body: DownloadIn, request: Request):
         if not u.startswith(("http://", "https://")):
             raise HTTPException(400, "Only http(s) links can be scheduled")
     target = dl._safe_dir(body.dir or config.CINEMA_DOWNLOAD_DIR)
-    opts = dl._add_opts(target, body.via_vpn)
-    gids = [dl._rpc("aria2.addUri", [[u], opts]) for u in body.urls]
+    # via_vpn pins to VPN; otherwise the global default route applies. Going
+    # through _add_uri keeps route metadata, dedup bookkeeping and the VPN
+    # proxy lifecycle identical for web, Telegram and cinema downloads.
+    route = "vpn" if body.via_vpn else dl.default_download_route()
+    if route == "vpn":
+        dl.vpn_proxy.ensure()
+    gids = [dl._add_uri(u, target, route,
+                        f"web:{getattr(request.state, 'username', '')}", "")
+            for u in body.urls]
     audit_action(request, "cinema.download", target=target[:256],
-                 detail=f"{len(gids)} Film2Media link(s) via_vpn={body.via_vpn}")
-    return {"ok": True, "gids": gids, "dir": target, "via_vpn": body.via_vpn}
+                 detail=f"{len(gids)} Film2Media link(s) route={route} via_vpn={body.via_vpn}")
+    return {"ok": True, "gids": gids, "dir": target, "route": route,
+            "via_vpn": body.via_vpn}
 
 
 # ---------------------------------------------------------------------------

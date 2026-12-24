@@ -43,6 +43,7 @@ import io.nexus.cinema.core.NexusAccent
 import io.nexus.cinema.core.NexusButton
 import io.nexus.cinema.core.NexusCard
 import io.nexus.cinema.core.NexusDanger
+import io.nexus.cinema.core.NexusDim
 import io.nexus.cinema.core.NexusField
 import io.nexus.cinema.core.NexusMuted
 import io.nexus.cinema.core.NexusText
@@ -261,11 +262,29 @@ fun DevicesScreen(
                             )
                             Text(
                                 "${device.kind} · ${device.status}" +
+                                    (if (device.online) " · connected" else "") +
+                                    (if (device.playing) " · playing" else "") +
                                     (if (device.id == runtime.store.deviceId) " · this phone" else ""),
                                 color = if (approved) NexusAccent else NexusMuted,
                                 fontSize = 10.sp,
                             )
                         }
+                        // Real presence dot: green only when the app on that
+                        // device currently has a live connection to NEXUS.
+                        Box(
+                            modifier = Modifier
+                                .width(10.dp)
+                                .height(10.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    when {
+                                        device.online && device.playing -> Color(0xFF2EE6A6)
+                                        device.online -> NexusAccent
+                                        else -> NexusDim
+                                    }
+                                ),
+                        )
+                        Spacer(Modifier.width(10.dp))
                         if (device.kind == "tv" && approved) {
                             Box(
                                 modifier = Modifier

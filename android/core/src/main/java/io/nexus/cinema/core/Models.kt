@@ -27,6 +27,8 @@ data class DeviceInfo(
     val name: String = "",
     val kind: String = "mobile",
     val status: String = "pending",
+    val online: Boolean = false,
+    val playing: Boolean = false,
     @SerialName("created_at") val createdAt: String? = null,
     @SerialName("last_seen_at") val lastSeenAt: String? = null,
 )
@@ -257,6 +259,167 @@ data class OnlineStream(
     val url: String = "",
     val kind: String = "direct",
     val title: String = "",
+)
+
+// ---- Online catalog (Film2Media browse / search / details / downloads) ----
+@Serializable
+data class OnlineCatalogItem(
+    @SerialName("post_id") val postId: String = "",
+    val kind: String = "movie",
+    val title: String = "",
+    @SerialName("title_fa") val titleFa: String = "",
+    val year: Int? = null,
+    val rating: Double? = null,
+    val image: String = "",
+    val url: String = "",
+    @SerialName("imdb_id") val imdbId: String = "",
+    val genres: List<String> = emptyList(),
+    val dubbed: Boolean = false,
+    val hardsub: Boolean = false,
+)
+
+@Serializable
+data class OnlineCatalogResponse(
+    val kind: String = "movie",
+    val genre: String = "",
+    val sortby: String = "newest",
+    val page: Int = 1,
+    val items: List<OnlineCatalogItem> = emptyList(),
+    @SerialName("has_more") val hasMore: Boolean = false,
+    val query: String? = null,
+)
+
+@Serializable
+data class OnlineGenresResponse(
+    val movie: List<OnlineGenre> = emptyList(),
+    val series: List<OnlineGenre> = emptyList(),
+)
+
+@Serializable
+data class OnlineGenre(
+    val slug: String = "",
+    val name: String = "",
+    val count: Int? = null,
+)
+
+@Serializable
+data class OnlineLink(
+    val url: String = "",
+    val quality: String = "",
+    val encoder: String = "",
+    val filename: String = "",
+)
+
+@Serializable
+data class OnlineLinkGroup(
+    val key: String = "other",
+    val label: String = "Other versions",
+    val links: List<OnlineLink> = emptyList(),
+)
+
+@Serializable
+data class OnlinePostDetails(
+    val title: String = "",
+    val year: Int? = null,
+    val poster: String = "",
+    val sections: List<OnlineLinkGroup> = emptyList(),
+    @SerialName("source_url") val sourceUrl: String = "",
+)
+
+@Serializable
+data class OnlineDownloadRequest(
+    val urls: List<String>,
+    val title: String = "",
+    @SerialName("via_vpn") val viaVpn: Boolean = false,
+)
+
+@Serializable
+data class OnlineDownloadAdded(
+    val url: String = "",
+    val gid: String = "",
+    val route: String = "",
+)
+
+@Serializable
+data class OnlineDownloadResponse(
+    val ok: Boolean = true,
+    val added: List<OnlineDownloadAdded> = emptyList(),
+    val route: String = "",
+)
+
+@Serializable
+data class OnlineDownloadItem(
+    val gid: String = "",
+    val url: String = "",
+    val title: String = "",
+    val status: String = "active",
+    val route: String = "",
+    val progress: Double = 0.0,
+    val speed: Long = 0,
+    val eta: Long = 0,
+    @SerialName("file_name") val fileName: String = "",
+    val dir: String = "",
+)
+
+@Serializable
+data class OnlineDownloadStats(
+    val speed: Long = 0,
+    val active: Int = 0,
+    val waiting: Int = 0,
+    val stopped: Int = 0,
+)
+
+@Serializable
+data class OnlineDownloadsResponse(
+    val items: List<OnlineDownloadItem> = emptyList(),
+    val stats: OnlineDownloadStats = OnlineDownloadStats(),
+)
+
+// ---- Persian music (Radio Javan) ----
+@Serializable
+data class MusicTrack(
+    val id: String = "",
+    val artist: String = "",
+    val song: String = "",
+    val thumbnail: String = "",
+    val album: String = "",
+    val date: String = "",
+)
+
+@Serializable
+data class MusicSearchResponse(
+    val query: String = "",
+    val items: List<MusicTrack> = emptyList(),
+    val available: Boolean = true,
+)
+
+@Serializable
+data class MusicTrendingResponse(val terms: List<String> = emptyList())
+
+@Serializable
+data class MusicSong(
+    val id: String = "",
+    val artist: String = "",
+    val song: String = "",
+    val album: String = "",
+    val date: String = "",
+    @SerialName("duration_s") val durationSeconds: Double? = null,
+    val thumbnail: String = "",
+    @SerialName("hls_url") val hlsUrl: String = "",
+    val plays: Long = 0,
+    val lyric: String = "",
+)
+
+@Serializable
+data class MusicHlsResponse(
+    val id: String = "",
+    val title: String = "",
+    val artist: String = "",
+    val song: String = "",
+    val url: String = "",
+    val kind: String = "hls",
+    val thumbnail: String = "",
+    @SerialName("duration_s") val durationSeconds: Double? = null,
 )
 
 @Serializable

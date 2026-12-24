@@ -46,6 +46,26 @@ data class CinemaConfig(val baseUrl: String) {
     val sessionsUrl: String get() = "$httpBase/api/cinema/v1/sessions"
     val historyUrl: String get() = "$httpBase/api/cinema/v1/history"
 
+    /** Server-side relay of an online session's upstream stream. */
+    fun sessionOnlineStream(sessionId: String): String =
+        "$httpBase/api/cinema/v1/sessions/$sessionId/online-stream"
+
+    val onlineBrowseUrl: String get() = "$httpBase/api/cinema/v1/online/browse"
+    val onlineGenresUrl: String get() = "$httpBase/api/cinema/v1/online/genres"
+    val onlineSearchUrl: String get() = "$httpBase/api/cinema/v1/online/search"
+    val onlineItemUrl: String get() = "$httpBase/api/cinema/v1/online/item"
+    val onlineDownloadUrl: String get() = "$httpBase/api/cinema/v1/online/download"
+    val onlineDownloadsUrl: String get() = "$httpBase/api/cinema/v1/online/downloads"
+
+    fun musicSearchUrl(q: String): String =
+        "$httpBase/api/cinema/v1/music/search?" +
+            java.net.URLEncoder.encode(q, "UTF-8")
+    val musicTrendingUrl: String get() = "$httpBase/api/cinema/v1/music/trending"
+    fun musicSongUrl(trackId: String): String =
+        "$httpBase/api/cinema/v1/music/songs/$trackId"
+    fun musicSongHlsUrl(trackId: String): String =
+        "$httpBase/api/cinema/v1/music/songs/$trackId/hls"
+
     companion object {
         fun valid(raw: String): Boolean {
             val value = raw.trim()

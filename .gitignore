@@ -20,11 +20,18 @@ venv/
 nexus.db
 session.secret
 secrets.key
+secrets.json
+data/
+workspace/
+uploads/
+logs/
 
 # Frontend
 frontend/source/node_modules/
 frontend/source/dist/
 frontend/source/.vite/
+dist-ssr/
+.eslintcache
 
 # Android / Gradle
 android/local.properties

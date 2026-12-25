@@ -26,15 +26,40 @@ import json
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from sqlalchemy import select
 
+from ..db import SessionLocal, now
 from . import sessions
-from .models import CinemaDevice
+from .models import CinemaDevice, CinemaSession
 from .notifier import notifier
 from .security import authenticate
 
 router = APIRouter()
 
-IDLE_TIMEOUT_S = 120
+# App-level `{"type":"ping"}` frames keep the socket alive. Protocol-level
+# WebSocket pings (OkHttp `pingInterval`) never surface through
+# `ws.receive_text()`, so they cannot feed this timer - clients must send the
+# JSON ping. The window is generous so a briefly suspended TV is not dropped.
+IDLE_TIMEOUT_S = 300
+ACTIVE_STATUSES = ("playing", "paused")
+
+
+def _touch_device(device_id: str) -> None:
+    """Mark the device as seen (WS presence feeds the phone's online dot)."""
+    try:
+        with SessionLocal() as db:
+            device = db.get(CinemaDevice, device_id)
+            if device is not None:
+                device.last_seen_at = now()
+                db.commit()
+    except Exception:
+        pass
+
+
+def _device_playing(db, device_id: str) -> bool:
+    return db.scalar(select(CinemaSession.id).where(
+        CinemaSession.device_id == device_id,
+        CinemaSession.status.in_(ACTIVE_STATUSES)).limit(1)) is not None
 
 
 def _token_from_headers(ws: WebSocket) -> str:
@@ -68,16 +93,28 @@ async def cinema_ws(ws: WebSocket):
         await ws.accept()
     user_id, device_id = auth.user.id, auth.device.id
     notifier.register(user_id, device_id, ws)
+    _touch_device(device_id)
     try:
+        with SessionLocal() as db:
+            device = db.get(CinemaDevice, device_id)
+            playing = device is not None and _device_playing(db, device_id)
         await ws.send_json({
             "type": "hello",
             "user": {"id": user_id, "username": auth.user.username},
             "device": {"id": device_id, "name": auth.device.name,
-                       "kind": auth.device.kind, "status": auth.device.status},
+                       "kind": auth.device.kind, "status": auth.device.status,
+                       "online": True, "playing": playing},
             "idle_timeout_s": IDLE_TIMEOUT_S,
         })
         await ws.send_json({"type": "resume",
                             "sessions": sessions.list_sessions(auth)})
+        # Let the other devices of this account know the TV just came online.
+        await notifier.broadcast_user(user_id, {
+            "type": "devices_changed",
+            "device": {"id": device_id, "name": auth.device.name,
+                       "kind": auth.device.kind, "status": auth.device.status,
+                       "online": True},
+        }, exclude_device=device_id)
         while True:
             try:
                 raw = await asyncio.wait_for(ws.receive_text(), timeout=IDLE_TIMEOUT_S)
@@ -128,6 +165,12 @@ async def cinema_ws(ws: WebSocket):
         pass
     finally:
         notifier.unregister(user_id, device_id, ws)
+        # Presence change: tell the remaining devices this one went away.
+        with contextlib.suppress(Exception):
+            await notifier.broadcast_user(user_id, {
+                "type": "devices_changed",
+                "device": {"id": device_id, "online": False},
+            })
 
 
 async def notify_device_updated(user_id: int, device: CinemaDevice) -> None:

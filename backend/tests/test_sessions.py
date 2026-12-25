@@ -250,3 +250,51 @@ def test_websocket_subprotocol_auth(sc, user):
                          f"nexus.{user['access_token']}"}) as ws:
             hello = ws.receive_json()
             assert hello["type"] == "hello"
+
+
+def test_progress_command_updates_position(sc, user, media_id):
+    s = sc.post("/api/cinema/v1/sessions", headers=_h(user),
+                json={"media_id": media_id}).json()
+    sid = s["id"]
+    r = sc.post(f"/api/cinema/v1/sessions/{sid}/command", headers=_h(user),
+                json={"command": "PROGRESS", "position_s": 1.25})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["status"] == "playing"          # status untouched by PROGRESS
+    assert body["position_s"] == 1.25           # inside the clip duration
+    assert body["revision"] > 1
+    assert sc.get(f"/api/cinema/v1/sessions/{sid}",
+                  headers=_h(user)).json()["position_s"] == 1.25
+    sc.post(f"/api/cinema/v1/sessions/{sid}/stop", headers=_h(user))
+
+
+def test_progress_rejected_for_stopped_session(sc, user, media_id):
+    s = sc.post("/api/cinema/v1/sessions", headers=_h(user),
+                json={"media_id": media_id}).json()
+    sc.post(f"/api/cinema/v1/sessions/{s['id']}/stop", headers=_h(user))
+    r = sc.post(f"/api/cinema/v1/sessions/{s['id']}/command", headers=_h(user),
+                json={"command": "PROGRESS", "position_s": 10})
+    assert r.status_code == 409
+
+
+def test_stale_device_session_does_not_block_new_playback(sc, user, media_id):
+    """A crashed player leaves its session 'playing'. Replaying on the same
+    device must resume or retire it — never answer 429."""
+    items = sc.get("/api/cinema/v1/admin/library").json()["items"]
+    others = [i["id"] for i in items if i["id"] != media_id]
+    if not others:
+        pytest.skip("library has a single item")
+    other = others[0]
+    s1 = sc.post("/api/cinema/v1/sessions", headers=_h(user),
+                 json={"media_id": media_id}).json()
+    assert s1["status"] == "playing"
+    # same device, different title: stale session must be retired, not 429
+    s2 = sc.post("/api/cinema/v1/sessions", headers=_h(user),
+                 json={"media_id": other}).json()
+    assert s2["status"] == "playing"
+    # same device, same title: the surviving session is resumed
+    s3 = sc.post("/api/cinema/v1/sessions", headers=_h(user),
+                 json={"media_id": other}).json()
+    assert s3.get("resumed") is True
+    assert s3["id"] == s2["id"]
+    sc.post(f"/api/cinema/v1/sessions/{s2['id']}/stop", headers=_h(user))

@@ -13,6 +13,7 @@ import Files from "./pages/Files";
 import Downloads from "./pages/Downloads";
 import VPN from "./pages/VPN";
 import Cinema from "./pages/Cinema";
+import Telegram from "./pages/Telegram";
 const Terminal = lazy(() => import("./pages/Terminal"));
 import Approvals from "./pages/Approvals";
 import Logs from "./pages/Logs";
@@ -23,7 +24,8 @@ type Me = { username: string; role: string };
 const VALID: Route[] = NAV.map((n) => n.id);
 
 function routeFromHash(): Route {
-  const h = location.hash.replace(/^#\/?/, "") as Route;
+  /* tolerate deep links like #/files?path=/srv/media — route id is before "?" */
+  const h = location.hash.replace(/^#\/?/, "").split("?")[0] as Route;
   return VALID.includes(h) ? h : "overview";
 }
 
@@ -106,6 +108,8 @@ function Inner({ me, onLogout }: { me: Me; onLogout: () => void }) {
         return <VPN />;
       case "cinema":
         return <Cinema role={me.role} />;
+      case "telegram":
+        return <Telegram />;
       case "terminal":
         return (
           <Suspense fallback={<div className="p-6 text-[12px] text-slate-500">Loading terminal…</div>}>

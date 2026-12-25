@@ -72,9 +72,14 @@ fun TvRemoteScreen(
     var state by remember { mutableStateOf<PlayerState?>(null) }
     var media by remember { mutableStateOf<MediaItem?>(null) }
     var tvName by remember { mutableStateOf("") }
+    var tvOnline by remember { mutableStateOf<Boolean?>(null) }
+    var tvPlaying by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
-    var volume by remember { mutableStateOf(100f) }
+    // Slider expects 0..1; the session volume is 0..100. A raw 0..100 value
+    // crashes Material3's Slider (IllegalArgumentException) the moment a TV
+    // session appears on screen.
+    var volume by remember { mutableStateOf(1f) }
     var dragging by remember { mutableStateOf(false) }
     var dragValue by remember { mutableStateOf(0f) }
     var showSubtitles by remember { mutableStateOf(false) }
@@ -87,7 +92,7 @@ fun TvRemoteScreen(
         val next = PlaybackReducer.reduce(state, session, null)
         if (next !== null && next !== state) {
             state = next
-            volume = next.volume.toFloat()
+            volume = (next.volume.coerceIn(0, 100)) / 100f
         }
     }
 
@@ -134,11 +139,24 @@ fun TvRemoteScreen(
     LaunchedEffect(deviceId) {
         runtime.startRealtime()
         runCatching { runtime.api.devices() }.onSuccess { list ->
-            tvName = list.devices.firstOrNull { it.id == deviceId }?.name.orEmpty()
+            list.devices.firstOrNull { it.id == deviceId }?.let { device ->
+                tvName = device.name
+                tvOnline = device.online
+                tvPlaying = device.playing
+            }
         }
         refreshSession()
         while (true) {
             delay(5000)
+            // Refresh presence AND session state continuously: the phone must
+            // know whether the TV app is actually running right now.
+            runCatching { runtime.api.devices() }.onSuccess { list ->
+                list.devices.firstOrNull { it.id == deviceId }?.let { device ->
+                    tvName = device.name
+                    tvOnline = device.online
+                    tvPlaying = device.playing
+                }
+            }
             if (state == null || state?.status == "stopped") refreshSession()
         }
     }
@@ -165,7 +183,21 @@ fun TvRemoteScreen(
 
     val current = state
     val active = current != null && current.status != "stopped"
-    val connected = wsStatus == WsStatus.Open
+    val phoneChannel = wsStatus == WsStatus.Open
+    // The dot reports the TV's own presence, not this phone's socket.
+    val tvReachable = tvOnline == true
+    val statusLabel = when {
+        tvReachable && (active) -> if (current?.status == "playing") "TV connected · playing" else "TV connected · paused"
+        tvReachable -> "TV connected"
+        tvOnline == false -> "TV app is not running"
+        else -> "Checking TV…"
+    }
+    val statusColor = when {
+        tvReachable && current?.status == "playing" -> Color(0xFF2EE6A6)
+        tvReachable -> NexusAccent
+        tvOnline == false -> NexusDanger
+        else -> NexusDim
+    }
 
     Column(
         modifier = Modifier
@@ -203,15 +235,37 @@ fun TvRemoteScreen(
                     modifier = Modifier
                         .size(8.dp)
                         .clip(CircleShape)
-                        .background(if (connected) NexusAccent else NexusDim)
+                        .background(statusColor)
                 )
                 Spacer(Modifier.width(6.dp))
                 Text(
-                    if (connected) "Connected" else "Reconnecting…",
-                    color = if (connected) NexusAccent else NexusMuted,
+                    statusLabel,
+                    color = if (tvReachable) NexusText else NexusMuted,
                     fontSize = 11.sp,
                 )
             }
+        }
+
+        if (!tvReachable && tvOnline != null) {
+            Text(
+                "The NEXUS app on this TV is closed. Start it (or reconnect the TV) and commands will work again.",
+                color = NexusDanger,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp, vertical = 6.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0x26FF5F6D))
+                    .padding(12.dp),
+            )
+        }
+        if (!phoneChannel) {
+            Text(
+                "This phone lost its realtime link to NEXUS. Reconnecting…",
+                color = NexusMuted, fontSize = 11.sp,
+                modifier = Modifier.padding(horizontal = 18.dp),
+            )
         }
 
         if (!active) {
@@ -429,8 +483,8 @@ fun TvRemoteScreen(
         Column(modifier = Modifier.padding(horizontal = 18.dp)) {
             Text("TV volume", color = NexusMuted, fontSize = 11.sp)
             Slider(
-                value = volume,
-                onValueChange = { volume = it },
+                value = volume.coerceIn(0f, 1f),
+                onValueChange = { volume = it.coerceIn(0f, 1f) },
                 onValueChangeFinished = { command("SET_VOLUME", vol = (volume * 100).toInt()) },
                 colors = SliderDefaults.colors(
                     thumbColor = NexusAccent,

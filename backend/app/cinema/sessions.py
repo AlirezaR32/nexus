@@ -21,7 +21,11 @@ from .notifier import notifier
 from .security import CinemaAuth, new_session_id
 
 COMMANDS = {"PLAY", "PAUSE", "RESUME", "STOP", "SEEK", "SET_VOLUME",
-            "SET_SUBTITLE", "SET_AUDIO_TRACK", "SET_SPEED", "SET_ASPECT"}
+            "SET_SUBTITLE", "SET_AUDIO_TRACK", "SET_SPEED", "SET_ASPECT",
+            "PROGRESS"}
+# Commands players send every few seconds just to keep the server-side
+# position fresh. They must not spam the audit event table or watch history.
+QUIET_COMMANDS = {"PROGRESS"}
 ASPECTS = ("fit", "fill", "stretch", "zoom")
 ACTIVE = ("playing", "paused")
 _lock = threading.RLock()
@@ -193,18 +197,27 @@ def create_session(auth: CinemaAuth, media_id: int, device_id: str | None = None
             row.revision += 1
             row.updated_at = now()
             resumed = True
+            # Retire any other stale session on this device (crashed player).
+            for other in db.scalars(select(CinemaSession).where(
+                    CinemaSession.device_id == device.id,
+                    CinemaSession.status.in_(ACTIVE))).all():
+                if other.id != row.id:
+                    _stop(db, other, other.position_s)
         else:
-            active_count = len(db.scalars(select(CinemaSession.id).where(
-                CinemaSession.user_id == auth.user.id,
-                CinemaSession.status.in_(ACTIVE))).all())
-            if active_count >= config.CINEMA_MAX_ACTIVE_SESSIONS:
-                raise HTTPException(429, "Too many active playback sessions; "
-                                         "stop one first")
-            # one active session per device
+            # Retire stale sessions on this device BEFORE the user-wide limit
+            # is evaluated, so a session left behind by a crashed player can
+            # never wedge the device with a spurious 429.
             for other in db.scalars(select(CinemaSession).where(
                     CinemaSession.device_id == device.id,
                     CinemaSession.status.in_(ACTIVE))).all():
                 _stop(db, other, other.position_s)
+            other_active = len(db.scalars(select(CinemaSession.id).where(
+                CinemaSession.user_id == auth.user.id,
+                CinemaSession.device_id != device.id,
+                CinemaSession.status.in_(ACTIVE))).all())
+            if other_active >= config.CINEMA_MAX_ACTIVE_SESSIONS:
+                raise HTTPException(429, "Too many active playback sessions; "
+                                         "stop one first")
             row = CinemaSession(
                 id=new_session_id(), user_id=auth.user.id, device_id=device.id,
                 media_id=media_id, status="playing",
@@ -286,6 +299,8 @@ def apply_command(auth: CinemaAuth, session_id: str, command: str,
         row = db.get(CinemaSession, session_id)
         if row is None or row.user_id != auth.user.id:
             raise HTTPException(404, "Session not found")
+        if row.status not in ACTIVE and command == "PROGRESS":
+            raise HTTPException(409, "Session is not active")
         media = db.get(CinemaMedia, row.media_id) if row.media_id else None
         duration = row.duration_s or (media.duration_s if media else 0) or 0
         if command == "PLAY":
@@ -359,13 +374,22 @@ def apply_command(auth: CinemaAuth, session_id: str, command: str,
             if aspect not in ASPECTS:
                 raise HTTPException(400, f"aspect must be one of {', '.join(ASPECTS)}")
             row.aspect = aspect
+        elif command == "PROGRESS":
+            # Heartbeat from the player: refresh the position without touching
+            # the status, the audit trail or the watch history. Safe to send
+            # every few seconds.
+            if "position_s" in payload:
+                row.position_s = _clamp_position(payload["position_s"], duration)
+            if row.duration_s in (0, None) and duration > 0:
+                row.duration_s = duration
 
         if command in ("PLAY", "PAUSE", "RESUME", "SEEK", "STOP") and media is not None:
             record_history(db, auth.user.id, row.media_id, row.position_s, duration)
         row.revision += 1
         row.updated_at = now()
-        _event(db, auth.user.id, row.id, row.media_id, command.lower(),
-               row.position_s, origin_device_id or "")
+        if command not in QUIET_COMMANDS:
+            _event(db, auth.user.id, row.id, row.media_id, command.lower(),
+                   row.position_s, origin_device_id or "")
         db.commit()
         payload_out = session_dict(db, row)
         revision = row.revision

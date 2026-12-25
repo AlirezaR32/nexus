@@ -64,6 +64,9 @@ class CinemaApi(
 
     suspend fun devices(): DeviceListResponse = get(config.devicesUrl)
 
+    suspend fun heartbeatDevice(deviceId: String): DeviceStatusResponse =
+        post("${config.devicesUrl}/$deviceId/heartbeat", Unit)
+
     suspend fun createDevice(name: String, kind: String): DeviceStatusResponse =
         post(config.devicesUrl, CreateDeviceRequest(name, kind))
 
@@ -150,6 +153,50 @@ class CinemaApi(
     suspend fun sendOnline(url: String, title: String, deviceId: String): SessionState =
         post("${config.httpBase}/api/cinema/v1/explorer/send",
             SendLinkRequest(url.trim(), title, deviceId))
+
+    // ------------------------------------------------ online catalog (F2M)
+    suspend fun onlineBrowse(
+        kind: String = "movie",
+        genre: String = "",
+        sortby: String = "newest",
+        page: Int = 1,
+    ): OnlineCatalogResponse = get(
+        config.onlineBrowseUrl + buildQuery(
+            "kind" to kind,
+            "genre" to genre.takeIf { it.isNotBlank() },
+            "sortby" to sortby,
+            "page" to page.toString(),
+        )
+    )
+
+    suspend fun onlineGenres(): OnlineGenresResponse = get(config.onlineGenresUrl)
+
+    suspend fun onlineSearch(q: String, page: Int = 1): OnlineCatalogResponse =
+        get(config.onlineSearchUrl + buildQuery(
+            "q" to q,
+            "page" to page.toString(),
+        ))
+
+    suspend fun onlineItem(url: String): OnlinePostDetails =
+        get(config.onlineItemUrl + buildQuery("url" to url))
+
+    suspend fun onlineDownload(urls: List<String>, title: String,
+                               viaVpn: Boolean = false): OnlineDownloadResponse =
+        post(config.onlineDownloadUrl,
+            OnlineDownloadRequest(urls.map { it.trim() }.filter { it.isNotEmpty() },
+                title, viaVpn))
+
+    suspend fun onlineDownloads(): OnlineDownloadsResponse = get(config.onlineDownloadsUrl)
+
+    // ------------------------------------------------ music (Radio Javan)
+    suspend fun musicSearch(q: String): MusicSearchResponse = get(config.musicSearchUrl(q))
+
+    suspend fun musicTrending(): MusicTrendingResponse = get(config.musicTrendingUrl)
+
+    suspend fun musicSong(trackId: String): MusicSong = get(config.musicSongUrl(trackId))
+
+    suspend fun musicSongHls(trackId: String): MusicHlsResponse =
+        get(config.musicSongHlsUrl(trackId))
 
     suspend fun sessions(): SessionsResponse = get(config.sessionsUrl)
 

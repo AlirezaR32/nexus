@@ -105,11 +105,9 @@ class PlayerViewModel(
 
     init {
         val dataSourceFactory = DefaultHttpDataSource.Factory()
-            .setDefaultRequestProperties(
-                if (online != null) emptyMap() else runtime.api.authHeaders
-            )
+            // Auth headers work for the library stream and the online relay.
+            .setDefaultRequestProperties(runtime.api.authHeaders)
             .setAllowCrossProtocolRedirects(true)
-        val mediaItemBuilder: PlayerMediaItem.Builder
         if (item != null) {
             val subtitles = item.subtitles.filter { !it.embedded && !it.url.isNullOrBlank() }.map { track ->
                 PlayerMediaItem.SubtitleConfiguration.Builder(
@@ -127,41 +125,35 @@ class PlayerViewModel(
                     .setSelectionFlags(0)
                     .build()
             }
-            mediaItemBuilder = PlayerMediaItem.Builder()
+            val mediaItemBuilder = PlayerMediaItem.Builder()
                 .setUri(item.absoluteStream(runtime.baseUrl))
                 .setSubtitleConfigurations(subtitles)
+            val mediaSource = DefaultMediaSourceFactory(dataSourceFactory)
+                .createMediaSource(mediaItemBuilder.build())
+            player.setMediaSource(mediaSource)
+            player.prepare()
+            player.playWhenReady = true
             if (item.resumePositionSeconds > 1) {
                 player.seekTo((item.resumePositionSeconds * 1000).toLong())
             }
-        } else {
-            val stream = online ?: OnlinePlay("", "direct", "Online stream")
-            mediaItemBuilder = PlayerMediaItem.Builder().setUri(stream.url)
-            when (stream.kind) {
-                "hls" -> mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
-                "dash" -> mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
-            }
-        }
-        val mediaSource = DefaultMediaSourceFactory(dataSourceFactory)
-            .createMediaSource(mediaItemBuilder.build())
-        player.setMediaSource(mediaSource)
-        player.prepare()
-        player.playWhenReady = true
-
-        player.addListener(object : Player.Listener {
-            override fun onPlayerError(error: PlaybackException) {
-                errorState.value = "Playback error: ${error.errorCodeName}"
-            }
-        })
-
-        scope.launch {
-            runCatching {
-                val session = if (item != null) {
+            scope.launch {
+                runCatching {
                     runtime.api.createSession(
                         mediaId = item.id,
                         deviceId = runtime.store.deviceId.ifBlank { null },
                         positionSeconds = item.resumePositionSeconds,
                     )
-                } else {
+                }.onSuccess { sessionIdState.value = it.id }
+                    .onFailure { errorState.value = it.message }
+            }
+        } else {
+            // Online links play through the NEXUS relay: the phone often cannot
+            // reach the source host directly, and the session must exist for the
+            // relay endpoint anyway. Prepare once the server has validated the
+            // URL and created the session.
+            player.playWhenReady = true
+            scope.launch {
+                runCatching {
                     val stream = online ?: OnlinePlay("", "direct", "Online stream")
                     runtime.api.createOnlineSession(
                         url = stream.url,
@@ -169,10 +161,33 @@ class PlayerViewModel(
                         title = stream.title,
                         deviceId = runtime.store.deviceId.ifBlank { null },
                     )
-                }
-                sessionIdState.value = session.id
-            }.onFailure { errorState.value = it.message }
+                }.onSuccess { session ->
+                    sessionIdState.value = session.id
+                    val url = session.online?.url ?: online?.url ?: ""
+                    val kind = session.online?.kind ?: online?.kind ?: "direct"
+                    if (url.isNotBlank()) {
+                        val builder = PlayerMediaItem.Builder().setUri(
+                            android.net.Uri.parse(runtime.config.sessionOnlineStream(session.id))
+                        )
+                        when (kind) {
+                            "hls" -> builder.setMimeType(MimeTypes.APPLICATION_M3U8)
+                            "dash" -> builder.setMimeType(MimeTypes.APPLICATION_MPD)
+                        }
+                        player.setMediaSource(
+                            DefaultMediaSourceFactory(dataSourceFactory).createMediaSource(builder.build())
+                        )
+                        player.prepare()
+                    }
+                }.onFailure { errorState.value = it.message }
+            }
         }
+
+        player.addListener(object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) {
+                errorState.value = "Playback error: ${error.errorCodeName}"
+            }
+        })
+
         scope.launch {
             while (true) {
                 delay(5000)
@@ -258,7 +273,9 @@ class PlayerViewModel(
         val position = player.currentPosition / 1000.0
         if (kotlin.math.abs(position - lastSentPosition) < 5) return
         lastSentPosition = position
-        send("SEEK", position = position)
+        // PROGRESS keeps the server position fresh without touching the
+        // status or polluting the watch history / audit trail.
+        send("PROGRESS", position = position)
     }
 
     private fun send(

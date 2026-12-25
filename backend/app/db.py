@@ -70,6 +70,7 @@ def _migrate(conn) -> None:
 def init_db() -> None:
     from . import models  # noqa: F401
     from .cinema import models as cinema_models  # noqa: F401  (registers cinema tables)
+    from .telegram import models as telegram_models  # noqa: F401
     Base.metadata.create_all(engine)
     with engine.begin() as conn:
         conn.execute(text("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)"))

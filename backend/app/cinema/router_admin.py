@@ -15,7 +15,7 @@ from sqlalchemy import delete, func, select
 from .. import config, rbac, security
 from ..audit import audit_action
 from ..db import SessionLocal, now
-from . import library, library_ext, online, subtitles
+from . import library, library_ext, music, online, subtitles
 from .models import (CinemaCollection, CinemaCollectionItem, CinemaDevice,
                      CinemaHistory, CinemaMedia, CinemaPairCode, CinemaSession,
                      CinemaUser)
@@ -31,6 +31,7 @@ write = APIRouter(prefix="/api/cinema/v1/admin", tags=["cinema-admin"],
 def _device_dict(d: CinemaDevice, username: str = "") -> dict:
     return {"id": d.id, "user_id": d.user_id, "username": username,
             "name": d.name, "kind": d.kind, "status": d.status,
+            "online": d.id in notifier.connected_devices(d.user_id),
             "last_seen_at": d.last_seen_at.isoformat() if d.last_seen_at else None,
             "last_ip": d.last_ip, "created_at":
                 d.created_at.isoformat() if d.created_at else None}
@@ -70,6 +71,8 @@ def stats():
                    "vpn_available": bool(config.DOWNLOAD_PROXY_URL)},
         "registration": config.CINEMA_ALLOW_REGISTRATION,
         "tmdb": bool(config.TMDB_API_KEY),
+        "enrich": library.enrich_status(),
+        "music": music.status(),
         "subtitles": {"opensubtitles": bool(config.OPENSUBTITLES_API_KEY),
                       "subdl": bool(config.SUBDL_API_KEY)},
         "ffmpeg": bool(library._ffprobe_bin()),
@@ -151,7 +154,23 @@ def scan(body: ScanIn, request: Request):
 
 @router.get("/scan/status")
 def scan_status():
-    return {**library.scan_status(), "last_scan": library.last_scan_summary()}
+    return {**library.scan_status(), "last_scan": library.last_scan_summary(),
+            "enrich": library.enrich_status()}
+
+
+class EnrichIn(BaseModel):
+    media_ids: list[int] | None = Field(default=None, max_length=1000)
+
+
+@write.post("/library/enrich-all")
+def enrich_all(body: EnrichIn, request: Request):
+    """Queue artwork/metadata auto-lookup for specific titles (or all missing)."""
+    if body.media_ids:
+        queued = library.queue_enrichment(body.media_ids)
+    else:
+        queued = library.enqueue_missing_art()
+    audit_action(request, "cinema.enrich", detail=f"queued={queued}")
+    return {"ok": True, "queued": queued, "status": library.enrich_status()}
 
 
 @write.post("/media/{media_id}/metadata")
@@ -250,6 +269,19 @@ def online_search(q: str = Query("", min_length=2, max_length=200),
     return online.search(q, limit)
 
 
+@router.get("/online/browse")
+def online_browse(kind: str = Query("movie", pattern="^(movie|series)$"),
+                  genre: str = Query("", max_length=48),
+                  sortby: str = Query("newest", max_length=24),
+                  page: int = Query(1, ge=1, le=200)):
+    return online.browse(kind, genre, sortby, page)
+
+
+@router.get("/online/genres")
+def online_genres():
+    return online.genres()
+
+
 @router.get("/online/post")
 def online_post(url: str = Query("", min_length=8, max_length=2048)):
     return online.post(url)
@@ -268,11 +300,19 @@ def online_download(body: DownloadIn, request: Request):
         if not u.startswith(("http://", "https://")):
             raise HTTPException(400, "Only http(s) links can be scheduled")
     target = dl._safe_dir(body.dir or config.CINEMA_DOWNLOAD_DIR)
-    opts = dl._add_opts(target, body.via_vpn)
-    gids = [dl._rpc("aria2.addUri", [[u], opts]) for u in body.urls]
+    # via_vpn pins to VPN; otherwise the global default route applies. Going
+    # through _add_uri keeps route metadata, dedup bookkeeping and the VPN
+    # proxy lifecycle identical for web, Telegram and cinema downloads.
+    route = "vpn" if body.via_vpn else dl.default_download_route()
+    if route == "vpn":
+        dl.vpn_proxy.ensure()
+    gids = [dl._add_uri(u, target, route,
+                        f"web:{getattr(request.state, 'username', '')}", "")
+            for u in body.urls]
     audit_action(request, "cinema.download", target=target[:256],
-                 detail=f"{len(gids)} Film2Media link(s) via_vpn={body.via_vpn}")
-    return {"ok": True, "gids": gids, "dir": target, "via_vpn": body.via_vpn}
+                 detail=f"{len(gids)} Film2Media link(s) route={route} via_vpn={body.via_vpn}")
+    return {"ok": True, "gids": gids, "dir": target, "route": route,
+            "via_vpn": body.via_vpn}
 
 
 # ---------------------------------------------------------------------------

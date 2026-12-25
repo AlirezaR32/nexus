@@ -72,6 +72,7 @@ fun TvLibraryScreen(
     runtime: TvRuntime,
     onOpen: (MediaItem) -> Unit,
     onLogout: () -> Unit,
+    onOpenOnline: () -> Unit = {},
 ) {
     var tab by remember { mutableStateOf(TvTab.Home) }
     var genre by remember { mutableStateOf("") }
@@ -159,7 +160,8 @@ fun TvLibraryScreen(
                     }
                 }
             }
-            TvButton(text = "Sign out", primary = false, onClick = onLogout)
+            TvButton("Online", primary = false, onClick = onOpenOnline)
+            TvButton("Sign out", primary = false, onClick = onLogout)
         }
 
         when {
@@ -467,9 +469,9 @@ private fun TvHero(item: MediaItem, baseUrl: String, onClick: () -> Unit) {
     }
 }
 
-/** D-pad focusable chip for the category tabs. */
+/** D-pad focusable chip for the category tabs (shared with the Online hub). */
 @Composable
-private fun TvTabChip(label: String, selected: Boolean, onClick: () -> Unit) {
+fun TvTabChip(label: String, selected: Boolean, onClick: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
     val shape = RoundedCornerShape(20.dp)
     Box(
@@ -501,7 +503,7 @@ private fun TvTabChip(label: String, selected: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-private fun TvFocusBox(onClick: () -> Unit, content: @Composable () -> Unit) {
+fun TvFocusBox(onClick: () -> Unit, content: @Composable () -> Unit) {
     var focused by remember { mutableStateOf(false) }
     Box(
         modifier = Modifier

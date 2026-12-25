@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import threading
 import time
+import hashlib
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -184,6 +185,12 @@ def _run_scan(force: bool, roots: list[str] | None) -> None:
         _set(duration_s=summary["duration_s"], running=False,
              finished_at=time.time())
         _save_last_scan(scan_status())
+        # Jellyfin-style automatic artwork: queue every title without a cover.
+        if config.CINEMA_AUTO_ENRICH:
+            try:
+                enqueue_missing_art()
+            except Exception:
+                pass
     except Exception as e:  # never leave the flag stuck
         _set(running=False, finished_at=time.time(), error=str(e)[:300],
              duration_s=round(time.time() - started, 2))
@@ -899,6 +906,30 @@ def list_collections(db) -> list[dict]:
 # ---------------------------------------------------------------------------
 # TMDB enrichment (explicit, cached, never on scan)
 # ---------------------------------------------------------------------------
+def _proxied_urlopen(url: str, timeout: float = 12):
+    """Open a URL directly, falling back to the VPN HTTP proxy.
+
+    TMDB and image hosts are intermittent from Iran. When direct fails and the
+    VPN proxy is healthy (it is started for VPN downloads anyway), retry the
+    same request through it - media routing is never changed globally.
+    """
+    try:
+        return urllib.request.urlopen(urllib.request.Request(url), timeout=timeout)
+    except Exception as direct_err:
+        proxy = (config.DOWNLOAD_PROXY_URL or "").strip()
+        if not proxy:
+            raise
+        try:
+            from ..telegram.vpnproxy import vpn_proxy
+        except Exception:
+            raise direct_err
+        if not vpn_proxy.healthy():
+            raise
+        handler = urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+        return urllib.request.build_opener(handler).open(
+            urllib.request.Request(url), timeout=timeout)
+
+
 def _tmdb_get(path: str, params: dict | None = None) -> dict:
     if not config.TMDB_API_KEY:
         raise HTTPException(503, "TMDB is not configured (NEXUS_TMDB_API_KEY)")
@@ -906,20 +937,21 @@ def _tmdb_get(path: str, params: dict | None = None) -> dict:
     query["api_key"] = config.TMDB_API_KEY
     url = "https://api.themoviedb.org/3" + path + "?" + urllib.parse.urlencode(query)
     req = urllib.request.Request(url, headers={
-        "Accept": "application/json", "User-Agent": "NEXUS-Cinema/1.1"})
+        "Accept": "application/json", "User-Agent": "NEXUS-Cinema/1.3"})
     try:
-        with urllib.request.urlopen(req, timeout=12) as r:
+        with _proxied_urlopen(req.full_url, 12) as r:
             return json.loads(r.read().decode())
     except urllib.error.HTTPError as e:
         raise HTTPException(502, f"TMDB error {e.code}") from e
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(502, f"TMDB unreachable: {e}") from e
 
 
 def _download(url: str, dest: Path) -> bool:
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "NEXUS-Cinema/1.1"})
-        with urllib.request.urlopen(req, timeout=20) as r:
+        with _proxied_urlopen(url, 20) as r:
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(r.read(8 * 1024 * 1024))
         return True
@@ -977,3 +1009,178 @@ def enrich_media(db, media_id: int) -> CinemaMedia:
     row.updated_at = now()
     db.commit()
     return row
+
+
+# ---------------------------------------------------------------------------
+# Auto-enrichment worker (Jellyfin-like covers without manual clicks)
+# ---------------------------------------------------------------------------
+# After each scan, every movie/series without poster art goes into a queue.
+# A slow background thread works through it: TMDB when a key is configured,
+# otherwise the Film2Media catalog image. The library UI immediately gets a
+# deterministic SVG placeholder, so cards never look broken either way.
+import queue as _queue_mod
+
+_enrich_queue: "_queue_mod.Queue[int]" = _queue_mod.Queue()
+_enrich_pending: set[int] = set()
+_enrich_state = {"queued": 0, "running": False, "done": 0, "failed": 0,
+                 "last_error": None, "worker_started": False}
+_enrich_lock = threading.Lock()
+
+
+def enrich_status() -> dict:
+    return {**_enrich_state, "pending": _enrich_queue.qsize()}
+
+
+def _enqueue(ids: list[int]) -> int:
+    added = 0
+    with _enrich_lock:
+        for mid in ids:
+            if mid in _enrich_pending:
+                continue
+            _enrich_pending.add(mid)
+            _enrich_queue.put(mid)
+            added += 1
+        _enrich_state["queued"] += added
+    if added:
+        _enrich_pending_wake.set()
+    return added
+
+
+def enqueue_missing_art(limit: int = 400) -> int:
+    """Queue every non-episode title that still has no poster art."""
+    with SessionLocal() as db:
+        rows = db.scalars(select(CinemaMedia.id).where(
+            CinemaMedia.hidden.is_(False),
+            CinemaMedia.missing.is_(False),
+            CinemaMedia.kind == "movie",
+            CinemaMedia.cover_path.is_(None)).limit(limit)).all()
+        # movies whose cover file vanished from disk are retried too
+        extra = [m.id for m in db.scalars(select(CinemaMedia).where(
+            CinemaMedia.hidden.is_(False), CinemaMedia.kind == "movie",
+            CinemaMedia.cover_path.is_not(None))).all()
+            if m.cover_path and not os.path.isfile(m.cover_path)][: limit]
+    return _enqueue(list(rows) + extra)
+
+
+def _f2m_lookup(title: str, year: int | None, kind: str) -> dict | None:
+    """Best Film2Media hit for a title; the catalog image becomes the poster."""
+    if not config.CINEMA_ENRICH_FALLBACK_F2M:
+        return None
+    try:
+        from . import online as online_catalog
+        data = online_catalog.search(title.strip()[:80], limit=12)
+        items = [i for i in data.get("items", []) if i.get("image")]
+        if not items:
+            return None
+
+        def score(item: dict) -> float:
+            s = 0.0
+            name = (item.get("title") or "").lower()
+            want = (title or "").lower()
+            if want and want[:24] in name:
+                s += 2.0
+            if year and item.get("year") == year:
+                s += 1.5
+            if (kind == "series") == (item.get("kind") == "series"):
+                s += 0.5
+            try:
+                s += min(float(item.get("rating") or 0) / 10.0, 1.0) * 0.5
+            except (TypeError, ValueError):
+                pass
+            return s
+
+        items.sort(key=score, reverse=True)
+        return items[0]
+    except Exception:
+        return None
+
+
+def auto_enrich_media(media_id: int) -> str:
+    """Fetch metadata/artwork for one title. Returns the source used."""
+    with SessionLocal() as db:
+        row = db.get(CinemaMedia, media_id)
+        if row is None or row.kind == "episode":
+            return "skipped"
+        if row.cover_path and os.path.isfile(row.cover_path):
+            return "already"
+        title = row.series_name or row.title
+        source = "none"
+        if config.TMDB_API_KEY:
+            try:
+                enrich_media(db, media_id)
+                db.expire(row)
+                source = "tmdb"
+            except Exception:
+                db.rollback()
+                source = "none"
+        if not (row.cover_path and os.path.isfile(row.cover_path)):
+            hit = _f2m_lookup(title, row.year,
+                              "series" if row.series_name else "movie")
+            if hit:
+                image = (hit.get("image") or "").strip()
+                dest = Path(config.CINEMA_POSTER_DIR) / (
+                    f"f2m_{hashlib.sha1(image.encode()).hexdigest()[:16]}.jpg")
+                if image and _download(image, dest) and dest.stat().st_size > 1024:
+                    row.cover_path = str(dest)
+                    if source == "none":
+                        source = "f2m"
+                if not row.year and hit.get("year"):
+                    row.year = hit["year"]
+                if row.rating in (None, 0) and hit.get("rating"):
+                    try:
+                        row.rating = float(hit["rating"])
+                    except (TypeError, ValueError):
+                        pass
+            elif source == "none":
+                source = "not_found"
+        row.updated_at = now()
+        db.commit()
+        return source
+
+
+def _enrich_worker() -> None:
+    _set_enrich(running=True)
+    while True:
+        try:
+            media_id = _enrich_queue.get(timeout=5)
+        except _queue_mod.Empty:
+            _set_enrich(running=False)
+            # idle: wait for the next enqueue without burning CPU
+            _enrich_pending_wake.wait()
+            _enrich_pending_wake.clear()
+            _set_enrich(running=True)
+            continue
+        try:
+            auto_enrich_media(media_id)
+            with _enrich_lock:
+                _enrich_state["done"] += 1
+                _enrich_pending.discard(media_id)
+        except Exception as e:
+            with _enrich_lock:
+                _enrich_state["failed"] += 1
+                _enrich_state["last_error"] = str(e)[:200]
+                _enrich_pending.discard(media_id)
+        time.sleep(config.CINEMA_ENRICH_INTERVAL_S)
+
+
+_enrich_pending_wake = threading.Event()
+_enrich_worker_thread: threading.Thread | None = None
+
+
+def _set_enrich(**kw) -> None:
+    with _enrich_lock:
+        _enrich_state.update(kw)
+
+
+def start_enrich_worker() -> None:
+    global _enrich_worker_thread
+    if _enrich_state.get("worker_started"):
+        return
+    _enrich_state["worker_started"] = True
+    _enrich_worker_thread = threading.Thread(target=_enrich_worker,
+                                             name="cinema-enrich", daemon=True)
+    _enrich_worker_thread.start()
+
+
+def queue_enrichment(ids: list[int]) -> int:
+    return _enqueue(ids)

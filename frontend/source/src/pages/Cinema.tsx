@@ -55,6 +55,7 @@ export default function Cinema({ role }: { role?: string } = {}) {
   const [playing, setPlaying] = useState<{ item: MediaItem; mode: "direct" | "remux" } | null>(null);
   const [busy, setBusy] = useState(false);
   const [scanBusy, setScanBusy] = useState(false);
+  const [enrichBusy, setEnrichBusy] = useState(false);
   const pollRef = useRef<number | null>(null);
 
   const loadStats = useCallback(async () => {
@@ -227,6 +228,22 @@ export default function Cinema({ role }: { role?: string } = {}) {
     }
   };
 
+  const enrichAll = async () => {
+    setEnrichBusy(true);
+    try {
+      const r: any = await api.post("/api/cinema/v1/admin/library/enrich-all", {});
+      toast.push(`Cover lookup queued for ${r.queued} title(s)`, "ok");
+      await loadStats();
+      // refresh the queue counter a few times while the worker runs
+      setTimeout(loadStats, 8000);
+      setTimeout(loadStats, 20000);
+    } catch (e: any) {
+      toast.push(e.message, "danger");
+    } finally {
+      setEnrichBusy(false);
+    }
+  };
+
   const items = data?.items ?? [];
   const total = data?.total ?? 0;
   const scanInfo: ScanStatus | undefined = data?.scan ?? stats?.scan;
@@ -370,6 +387,13 @@ export default function Cinema({ role }: { role?: string } = {}) {
                     <Button size="sm" variant="ghost" onClick={() => scan(true)} disabled={scanBusy || !!scanInfo?.running}>
                       Force
                     </Button>
+                    <Button size="sm" variant="ghost" onClick={enrichAll}
+                      disabled={enrichBusy} title="Look up posters and metadata for every title without cover art">
+                      {enrichBusy ? <Spinner /> : <Icon name="film" size={12} />} Fetch covers
+                    </Button>
+                    {(stats?.enrich?.pending ?? 0) > 0 && (
+                      <Badge tone="info">cover lookup: {stats?.enrich.pending} queued</Badge>
+                    )}
                     {(stats?.library.missing ?? 0) > 0 && (
                       <Button size="sm" variant="ghost" onClick={cleanupMissing}>
                         <Icon name="trash" size={12} /> Clean missing

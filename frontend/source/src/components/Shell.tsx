@@ -12,6 +12,7 @@ export type Route =
   | "downloads"
   | "vpn"
   | "cinema"
+  | "telegram"
   | "terminal"
   | "approvals"
   | "logs"
@@ -23,10 +24,11 @@ export const NAV: { id: Route; label: string; icon: string; hint: string; adminO
   { id: "sessions", label: "Sessions", icon: "sessions", hint: "Crush + agent sessions" },
   { id: "providers", label: "AI Providers", icon: "providers", hint: "Keys, models, usage" },
   { id: "infrastructure", label: "Infrastructure", icon: "infra", hint: "Services, disks, network" },
-  { id: "files", label: "Files", icon: "folder", hint: "File manager: browse, edit, upload" },
+  { id: "files", label: "Files", icon: "folder", hint: "File manager: browse, search, zip, analyze" },
   { id: "downloads", label: "Downloads", icon: "download", hint: "aria2 queue, speed, folder" },
   { id: "vpn", label: "VPN", icon: "vpn", hint: "Subscriptions, nodes, tests", adminOnly: true },
   { id: "cinema", label: "Cinema", icon: "film", hint: "Media library, Film2Media, covers" },
+  { id: "telegram", label: "Telegram", icon: "bot", hint: "Bot, linked users, notifications, VPN route", adminOnly: true },
   { id: "terminal", label: "Terminal", icon: "terminal", hint: "PTY shell", adminOnly: true },
   { id: "approvals", label: "Approvals", icon: "approvals", hint: "Gate for risky actions" },
   { id: "logs", label: "Logs & Audit", icon: "logs", hint: "journald, audit trail" },

@@ -2,12 +2,14 @@ package io.nexus.cinema.core
 
 import android.content.Context
 import coil.ImageLoader
+import coil.decode.SvgDecoder
 import okhttp3.OkHttpClient
 
 /**
  * Coil image loader that sends the cinema bearer token with poster and backdrop
  * requests. The server protects `/media/{id}/poster` with the cinema login, so
- * images fail with 401 unless the token is attached.
+ * images fail with 401 unless the token is attached. The SVG decoder renders
+ * the server's generated placeholder covers for titles without artwork.
  */
 fun nexusImageLoader(context: Context, store: TokenStore): ImageLoader =
     ImageLoader.Builder(context)
@@ -26,5 +28,6 @@ fun nexusImageLoader(context: Context, store: TokenStore): ImageLoader =
                 }
                 .build()
         }
+        .components { add(SvgDecoder.Factory()) }
         .crossfade(true)
         .build()

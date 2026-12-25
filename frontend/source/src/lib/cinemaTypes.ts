@@ -126,6 +126,15 @@ export type CinemaStats = {
   registration: boolean;
   tmdb: boolean;
   ffmpeg: boolean;
+  enrich?: {
+    queued: number;
+    pending: number;
+    done: number;
+    failed: number;
+    running: boolean;
+    worker_started: boolean;
+    last_error?: string | null;
+  };
   limits: { scan_limit: number; scan_depth: number; max_sessions: number };
 };
 
@@ -176,6 +185,8 @@ export type CinemaDevice = {
   name: string;
   kind: string;
   status: "pending" | "approved" | "revoked" | string;
+  online?: boolean;
+  playing?: boolean;
   last_seen_at?: string | null;
   last_ip?: string;
   created_at?: string | null;

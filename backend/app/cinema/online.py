@@ -273,3 +273,176 @@ def post(url: str) -> dict:
                  "removed, or the page layout changed.")
     data["base"] = base
     return data
+
+
+# ---------------------------------------------------------------------------
+# Catalog browsing: archive pages (movies / series / genres / sort / pages).
+# The layout matches the WordPress theme used by Film2Media: each card is an
+# `<article class="entry">` with a stretched-link anchor, an `entry-title` h2,
+# a poster image, a `x.x / 10` rating and an `entry-ganers` genre block.
+# ---------------------------------------------------------------------------
+_ARTICLE_RE = re.compile(r"<article class=\"entry\">([\s\S]*?)</article>", re.IGNORECASE)
+_STRETCHED_LINK_RE = re.compile(
+    r"<a[^>]*href=\"([^\"]+)\"[^>]*class=\"[^\"]*stretched-link", re.IGNORECASE)
+_ENTRY_TITLE_RE = re.compile(r"<h2 class=\"entry-title\">([\s\S]*?)</h2>", re.IGNORECASE)
+_IMG_SRC_RE = re.compile(r"<img[^>]*\ssrc=\"([^\"]+)\"", re.IGNORECASE)
+_RATING_RE = re.compile(r"<strong[^>]*>([\d.]+)</strong>\s*/\s*10", re.IGNORECASE)
+_GENRES_BLOCK_RE = re.compile(r"<div class=\"entry-ganers\">([\s\S]*?)</div>", re.IGNORECASE)
+_GENRE_LINK_RE = re.compile(
+    r"<a[^>]+href=\"[^\"]*/genres/([^/?\"]+)/[^\"]*\"[^>]*>([\s\S]*?)</a>", re.IGNORECASE)
+_GENRE_PAGE_RE = re.compile(
+    r"<li><a href=\"[^\"]*/genres/([^/?\"]+)/\?type=(movie|series)\">([\s\S]*?)</a>"
+    r"\s*(?:\((\d+)\))?", re.IGNORECASE)
+_NEXT_PAGE_RE = re.compile(r"<link[^>]+rel=\"next\"", re.IGNORECASE)
+_SEARCH_NEXT_RE = re.compile(r"<a[^>]*class=\"[^\"]*page-numbers", re.IGNORECASE)
+
+SORT_OPTIONS = ("newest", "modified", "popular", "imdb_rate", "release")
+
+_GENRE_SLUG_FA = {
+    "action": "اکشن", "adventure": "ماجراجویی", "animation": "انیمیشن",
+    "anime": "انیمه", "biography": "زندگی‌نامه", "comedy": "کمدی",
+    "crime": "جنایی", "documentary": "مستند", "drama": "درام",
+    "family": "خانوادگی", "fantasy": "فانتزی", "history": "تاریخی",
+    "horror": "ترسناک", "music": "موسیقی", "mystery": "معمایی",
+    "romance": "عاشقانه", "sci-fi": "علمی تخیلی", "short": "کوتاه",
+    "sport": "ورزشی", "thriller": "هیجانی", "war": "جنگی", "western": "وسترن",
+}
+
+
+def _decode_entities(text: str) -> str:
+    text = html.unescape(text or "")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _entry_year(fragment: str, title: str) -> int | None:
+    for candidate in (title, _clean_text(fragment)[:200]):
+        m = _YEAR_RE.search(candidate or "")
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def _parse_catalog_entries(page_html: str, base: str,
+                           fallback_kind: str | None = None) -> list[dict]:
+    items: list[dict] = []
+    seen: set[str] = set()
+    for match in _ARTICLE_RE.finditer(page_html):
+        block = match.group(1)
+        link_m = _STRETCHED_LINK_RE.search(block)
+        title_m = _ENTRY_TITLE_RE.search(block)
+        if not link_m or not title_m:
+            continue
+        url = urllib.parse.urljoin(base + "/", html.unescape(link_m.group(1)).strip())
+        title = _decode_entities(title_m.group(1))
+        if not url or not title or url in seen:
+            seen.add(url)
+            continue
+        poster_m = _IMG_SRC_RE.search(block)
+        rating_m = _RATING_RE.search(block)
+        genres_m = _GENRES_BLOCK_RE.search(block)
+        genres: list[str] = []
+        if genres_m:
+            for gm in _GENRE_LINK_RE.finditer(genres_m.group(1)):
+                name = _decode_entities(gm.group(2))
+                if name and name not in genres:
+                    genres.append(name)
+        kind = fallback_kind or ("series" if "/series/" in url else "movie")
+        items.append({
+            "post_id": "",
+            "kind": kind,
+            "title": title,
+            "title_fa": "",
+            "year": _entry_year(block, title),
+            "rating": float(rating_m.group(1)) if rating_m else None,
+            "image": urllib.parse.urljoin(base + "/", html.unescape(poster_m.group(1)).strip())
+                     if poster_m else "",
+            "url": url,
+            "imdb_id": "",
+            "meta": "",
+            "genres": genres,
+            "dubbed": False,
+            "hardsub": False,
+            "members_only": False,
+            "votes": None,
+        })
+        seen.add(url)
+    return items
+
+
+def _archive_path(kind: str, genre: str, sortby: str, page: int) -> str:
+    kind = kind if kind in ("movie", "series") else "movie"
+    if genre:
+        path = f"/genres/{urllib.parse.quote(genre.strip())}/?type={kind}"
+    else:
+        path = f"/{kind}s/"
+    path += "&" if "?" in path else "?"
+    return path + urllib.parse.urlencode({
+        "sortby": sortby if sortby in SORT_OPTIONS else "newest",
+        "paged": max(1, page)})
+
+
+def browse(kind: str = "movie", genre: str = "", sortby: str = "newest",
+           page: int = 1) -> dict:
+    """Browse the catalog archive: latest/popular movies or series, per genre."""
+    raw, final, base = _get_any(_archive_path(kind, genre, sortby, page))
+    page_html = raw.decode("utf-8", "replace")
+    items = _parse_catalog_entries(page_html, base,
+                                   "series" if kind == "series" else "movie")
+    return {"kind": kind, "genre": genre, "sortby": sortby, "page": page,
+            "items": items, "has_more": bool(_NEXT_PAGE_RE.search(page_html)),
+            "source": base}
+
+
+def genres() -> dict:
+    """Genre slugs for movies and series from the archive sidebar."""
+    raw, _final, base = _get_any("/")
+    page_html = raw.decode("utf-8", "replace")
+    buckets: dict[str, list[dict]] = {"movie": [], "series": []}
+    for gm in _GENRE_PAGE_RE.finditer(page_html):
+        slug = gm.group(1).strip()
+        kind = "series" if gm.group(2).lower().startswith("series") else "movie"
+        name = _decode_entities(gm.group(3))
+        count = int(gm.group(4)) if gm.group(4) else None
+        if not slug:
+            continue
+        entry = {"slug": slug, "name": _GENRE_SLUG_FA.get(slug, name or slug),
+                 "count": count}
+        if entry["name"] not in [g["name"] for g in buckets[kind]]:
+            buckets[kind].append(entry)
+    return {"movie": buckets["movie"], "series": buckets["series"],
+            "source": base}
+
+
+def search_pages(query: str, page: int = 1, limit: int = 30) -> dict:
+    """Search with a JSON-first strategy and an archive fallback.
+
+    The Meilisearch quick-search endpoint is fast but occasionally gated; the
+    WordPress `?s=` search always answers, so both paths share one result shape.
+    """
+    q = (query or "").strip()
+    if len(q) < 2:
+        raise HTTPException(400, "Query must be at least 2 characters")
+    try:
+        data = search(q, limit)
+        if data["items"]:
+            data["page"] = 1
+            data["has_more"] = False
+            return data
+    except HTTPException as quick_err:
+        raw, final, base = _get_any("/?" + urllib.parse.urlencode(
+            {"s": q, "paged": max(1, page)}))
+        page_html = raw.decode("utf-8", "replace")
+        items = _parse_catalog_entries(page_html, base)
+        if not items:
+            raise quick_err
+        return {"query": q, "items": items[:limit], "page": max(1, page),
+                "has_more": bool(_SEARCH_NEXT_RE.search(page_html)),
+                "source": base}
+    # quick-search answered but empty: fall through to the archive search
+    raw, final, base = _get_any("/?" + urllib.parse.urlencode(
+        {"s": q, "paged": max(1, page)}))
+    page_html = raw.decode("utf-8", "replace")
+    items = _parse_catalog_entries(page_html, base)
+    return {"query": q, "items": items[:limit], "page": max(1, page),
+            "has_more": bool(_SEARCH_NEXT_RE.search(page_html)),
+            "source": base}

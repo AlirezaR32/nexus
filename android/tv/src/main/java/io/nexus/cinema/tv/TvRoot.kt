@@ -16,9 +16,11 @@ import io.nexus.cinema.tv.ui.TvAuthScreen
 import io.nexus.cinema.tv.ui.TvDetailScreen
 import io.nexus.cinema.tv.ui.TvLibraryScreen
 import io.nexus.cinema.tv.ui.TvOnlinePlay
+import io.nexus.cinema.tv.ui.TvOnlineScreen
 import io.nexus.cinema.tv.ui.TvPairingScreen
 import io.nexus.cinema.tv.ui.TvPlayerScreen
 import io.nexus.cinema.tv.ui.TvServerSetupScreen
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 sealed class TvScreen {
@@ -26,6 +28,7 @@ sealed class TvScreen {
     data object Auth : TvScreen()
     data class Pairing(val deviceId: String, val code: String?) : TvScreen()
     data object Library : TvScreen()
+    data object Online : TvScreen()
     data class Detail(val item: MediaItem) : TvScreen()
     data class Player(
         val item: MediaItem?,
@@ -60,6 +63,19 @@ fun TvRoot(store: PrefsTokenStore, onChange: () -> Unit) {
                     onChange()
                 }
                 else -> screen = TvScreen.Library
+            }
+        }
+    }
+
+    // Device heartbeat: keeps last_seen fresh for the phone's device list even
+    // when no WebSocket frame is in flight (e.g. paused playback).
+    LaunchedEffect(token) {
+        if (token.isBlank()) return@LaunchedEffect
+        while (true) {
+            delay(60_000)
+            val id = store.deviceId
+            if (id.isNotBlank()) {
+                runCatching { runtime.api.heartbeatDevice(id) }
             }
         }
     }
@@ -108,6 +124,7 @@ fun TvRoot(store: PrefsTokenStore, onChange: () -> Unit) {
             is TvScreen.Detail -> TvScreen.Library
             is TvScreen.Player -> if (s.item != null) TvScreen.Detail(s.item) else TvScreen.Library
             is TvScreen.Pairing -> TvScreen.Auth
+            is TvScreen.Online -> TvScreen.Library
             else -> TvScreen.Library
         }
     }
@@ -144,6 +161,14 @@ fun TvRoot(store: PrefsTokenStore, onChange: () -> Unit) {
         is TvScreen.Library -> TvLibraryScreen(
             runtime = runtime,
             onOpen = { screen = TvScreen.Detail(it) },
+            onLogout = ::logout,
+            onOpenOnline = { screen = TvScreen.Online },
+        )
+        is TvScreen.Online -> TvOnlineScreen(
+            runtime = runtime,
+            onPlayOnline = { url, kind, title ->
+                screen = TvScreen.Player(item = null, online = TvOnlinePlay(url, kind, title))
+            },
             onLogout = ::logout,
         )
         is TvScreen.Detail -> TvDetailScreen(

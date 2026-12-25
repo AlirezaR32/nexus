@@ -36,6 +36,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
     api("com.squareup.okhttp3:okhttp:4.12.0")
     api("io.coil-kt:coil-compose:2.7.0")
+    api("io.coil-kt:coil-svg:2.7.0")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
 }

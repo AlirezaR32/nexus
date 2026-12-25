@@ -12,6 +12,7 @@ import datetime as dt
 import json
 import os
 import secrets
+import urllib.parse
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -32,7 +33,8 @@ from .security import (CinemaAuth, approved_device, clear_failures,
                        retry_in_s, revoke_device_tokens, revoke_token,
                        revoke_user_tokens, validate_password, validate_username,
                        verify_password)
-from .streaming import art_response, remux_response, stream_response, subtitle_response
+from .streaming import (art_response, online_stream_response, remux_response,
+                        stream_response, subtitle_response)
 
 public = APIRouter(prefix="/api/cinema/v1", tags=["cinema-auth"])
 router = APIRouter(prefix="/api/cinema/v1", tags=["cinema"],
@@ -83,6 +85,25 @@ def _device_dict(device: CinemaDevice) -> dict:
             "created_at": device.created_at.isoformat() if device.created_at else None,
             "last_seen_at": (device.last_seen_at.isoformat()
                              if device.last_seen_at else None)}
+
+
+def _device_connected(device: CinemaDevice) -> bool:
+    """True only when the device currently has a live WebSocket."""
+    return device.id in notifier.connected_devices(device.user_id)
+
+
+def _device_payload(db, device: CinemaDevice) -> dict:
+    """Device info with the real connection state the phone shows.
+
+    `online` = the app is running right now (live WS socket, not a stale
+    last_seen timestamp); `playing` = an active playback session exists.
+    """
+    payload = _device_dict(device)
+    payload["online"] = _device_connected(device)
+    payload["playing"] = db.scalar(select(CinemaSession.id).where(
+        CinemaSession.device_id == device.id,
+        CinemaSession.status.in_(("playing", "paused"))).limit(1)) is not None
+    return payload
 
 
 def _issue_pair_code(db, device: CinemaDevice) -> str:
@@ -301,10 +322,10 @@ class PairIn(BaseModel):
     code: str = Field(min_length=4, max_length=16, pattern=r"^[0-9]+$")
 
 
-def _notify_device(user_id: int, device: CinemaDevice) -> None:
+def _notify_device(db, user_id: int, device: CinemaDevice) -> None:
     notifier.broadcast_user_threadsafe(user_id, {
         "type": "device_updated",
-        "device": _device_dict(device),
+        "device": _device_payload(db, device),
     })
 
 
@@ -315,8 +336,8 @@ def create_device(body: DeviceIn, auth: CinemaAuth = Depends(current_cinema)):
         device.last_seen_at = now()
         db.commit()
         pairing = _pairing_payload(db, device)
-        _notify_device(auth.user.id, device)
-        return {"device": _device_dict(device), "pairing": pairing}
+        _notify_device(db, auth.user.id, device)
+        return {"device": _device_payload(db, device), "pairing": pairing}
 
 
 @router.get("/devices")
@@ -325,7 +346,7 @@ def list_devices(auth: CinemaAuth = Depends(current_cinema)):
         rows = db.scalars(select(CinemaDevice).where(
             CinemaDevice.user_id == auth.user.id).order_by(
             CinemaDevice.created_at)).all()
-        return {"devices": [_device_dict(d) for d in rows],
+        return {"devices": [_device_payload(db, d) for d in rows],
                 "pairing_ttl_s": config.CINEMA_PAIRING_TTL_S}
 
 
@@ -337,7 +358,7 @@ def device_status(device_id: str, auth: CinemaAuth = Depends(current_cinema)):
             raise HTTPException(404, "Device not found")
         device.last_seen_at = now()
         db.commit()
-        return {"device": _device_dict(device),
+        return {"device": _device_payload(db, device),
                 "pairing": _pairing_payload(db, device)}
 
 
@@ -359,8 +380,8 @@ def pair_device(body: PairIn, auth: CinemaAuth = Depends(current_cinema)):
         device.last_seen_at = now()
         row.used = True
         db.commit()
-        _notify_device(auth.user.id, device)
-        return {"ok": True, "device": _device_dict(device)}
+        _notify_device(db, auth.user.id, device)
+        return {"ok": True, "device": _device_payload(db, device)}
 
 
 @router.post("/devices/{device_id}/heartbeat")
@@ -374,7 +395,7 @@ def heartbeat(device_id: str, request: Request,
         device.last_ip = _client_ip(request)[:64]
         device.user_agent = request.headers.get("user-agent", "")[:256]
         db.commit()
-        return {"ok": True, "device": _device_dict(device)}
+        return {"ok": True, "device": _device_payload(db, device)}
 
 
 @router.delete("/devices/{device_id}")
@@ -388,7 +409,7 @@ def remove_device(device_id: str, auth: CinemaAuth = Depends(current_cinema)):
         device.status = "revoked"
         revoke_device_tokens(db, device.id)
         db.commit()
-        _notify_device(auth.user.id, device)
+        _notify_device(db, auth.user.id, device)
         return {"ok": True}
 
 
@@ -752,8 +773,10 @@ def explorer_delete(link_id: int, auth: CinemaAuth = Depends(current_cinema)):
 @router.post("/explorer/send")
 def explorer_send(body: SendLinkIn,
                   auth: CinemaAuth = Depends(approved_device)):
-    """Validate an online link and start it on the chosen TV. The TV fetches
-    the stream directly; only the URL is sent, never cookies or tokens."""
+    """Validate an online link and start it on the chosen TV. Playback is
+    relayed through the server (`/sessions/{id}/online-stream`), so TVs on
+    networks that cannot reach the source host still play.
+    """
     info = explorer.check(body.url)
     title = body.title.strip() or info.get("filename") or "Online stream"
     with SessionLocal() as db:
@@ -761,3 +784,108 @@ def explorer_send(body: SendLinkIn,
                           info["kind"], info["content_type"])
     return sessions.create_online_session(auth, info["url"], info["kind"], title,
                                           body.device_id)
+
+
+# --------------------------------------------------------------------------
+# online session streaming (server-side relay for external links)
+# --------------------------------------------------------------------------
+@router.get("/sessions/{session_id}/online-stream")
+def online_stream(session_id: str, request: Request,
+                  auth: CinemaAuth = Depends(approved_device)):
+    with SessionLocal() as db:
+        row = db.get(CinemaSession, session_id)
+        if row is None or row.user_id != auth.user.id:
+            raise HTTPException(404, "Session not found")
+        row.updated_at = now()
+        db.commit()
+    return online_stream_response(row, request, head_only=False)
+
+
+@router.head("/sessions/{session_id}/online-stream")
+def online_stream_head(session_id: str, request: Request,
+                       auth: CinemaAuth = Depends(approved_device)):
+    with SessionLocal() as db:
+        row = db.get(CinemaSession, session_id)
+        if row is None or row.user_id != auth.user.id:
+            raise HTTPException(404, "Session not found")
+    return online_stream_response(row, request, head_only=True)
+
+
+# --------------------------------------------------------------------------
+# online catalog (Film2Media browse / search / details / download)
+# --------------------------------------------------------------------------
+class OnlineDownloadIn(BaseModel):
+    urls: list[str] = Field(min_length=1, max_length=12)
+    title: str = Field(default="", max_length=256)
+    via_vpn: bool = False
+
+
+@router.get("/online/browse")
+def online_browse(kind: str = Query("movie", pattern="^(movie|series)$"),
+                  genre: str = Query("", max_length=48),
+                  sortby: str = Query("newest", max_length=24),
+                  page: int = Query(1, ge=1, le=200),
+                  auth: CinemaAuth = Depends(current_cinema)):
+    from . import online as online_catalog
+    return online_catalog.browse(kind, genre, sortby, page)
+
+
+@router.get("/online/genres")
+def online_genres(auth: CinemaAuth = Depends(current_cinema)):
+    from . import online as online_catalog
+    return online_catalog.genres()
+
+
+@router.get("/online/search")
+def online_search(q: str = Query("", min_length=2, max_length=120),
+                  page: int = Query(1, ge=1, le=50),
+                  limit: int = Query(30, ge=1, le=50),
+                  auth: CinemaAuth = Depends(current_cinema)):
+    from . import online as online_catalog
+    return online_catalog.search_pages(q, page, limit)
+
+
+@router.get("/online/item")
+def online_item(url: str = Query(..., min_length=8, max_length=2048),
+                auth: CinemaAuth = Depends(current_cinema)):
+    """Parse one catalog post into quality groups with direct links."""
+    from . import online as online_catalog
+    return online_catalog.post(url)
+
+
+@router.post("/online/download")
+def online_download(body: OnlineDownloadIn,
+                    auth: CinemaAuth = Depends(approved_device)):
+    """Send catalog links to aria2; they land in the local library on the
+    next scan. Route choice follows the same direct/VPN rule as the admin
+    panel - VPN downloads fail closed when the proxy is unavailable."""
+    from ..routers.downloads import _add_uri
+    from ..telegram.service import default_download_route
+    route = "vpn" if body.via_vpn else default_download_route()
+    target = config.CINEMA_DOWNLOAD_DIR
+    added = []
+    for raw in body.urls:
+        url = (raw or "").strip()
+        if not url:
+            continue
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            raise HTTPException(400, "Only http(s) links can be downloaded")
+        gid = _add_uri(url, target, route, f"cinema:{auth.user.id}", body.title)
+        added.append({"url": url, "gid": gid, "route": route})
+    if not added:
+        raise HTTPException(400, "No download links were provided")
+    return {"ok": True, "added": added, "route": route}
+
+
+@router.get("/online/downloads")
+def online_downloads(auth: CinemaAuth = Depends(current_cinema)):
+    """Queue snapshot for the apps (active/waiting/stopped, shaped like the
+    admin downloads page so one renderer can serve both)."""
+    from ..routers.downloads import _queue, _rpc
+    stat = _rpc("aria2.getGlobalStat") or {}
+    return {"items": _queue(),
+            "stats": {"speed": int(stat.get("downloadSpeed") or 0),
+                      "active": int(stat.get("numActive") or 0),
+                      "waiting": int(stat.get("numWaiting") or 0),
+                      "stopped": int(stat.get("numStopped") or 0)}}

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -91,15 +92,18 @@ class TvPlayerViewModel(
     val error = MutableStateFlow<String?>(null)
     val stopped = MutableStateFlow(false)
     val state = MutableStateFlow<PlayerState?>(null)
+    val preparing = MutableStateFlow(false)
 
     private var sessionId: String? = null
     private var lastRevision = -1L
     private var lastSentPosition = -1.0
+    private val httpFactory = DefaultHttpDataSource.Factory()
+        // Auth headers work for BOTH the library stream and the server-side
+        // online relay; only a raw external URL would need none.
+        .setDefaultRequestProperties(runtime.api.authHeaders)
+        .setAllowCrossProtocolRedirects(true)
 
     init {
-        val dataSourceFactory = DefaultHttpDataSource.Factory()
-            .setDefaultRequestProperties(if (online != null) emptyMap() else runtime.api.authHeaders)
-            .setAllowCrossProtocolRedirects(true)
         val startPosition = hint?.positionSeconds
             ?: (item?.resumePositionSeconds ?: 0.0)
         if (item != null) {
@@ -124,26 +128,29 @@ class TvPlayerViewModel(
                 .setSubtitleConfigurations(subtitles)
                 .build()
             player.setMediaSource(
-                ProgressiveMediaSource.Factory(dataSourceFactory).createMediaSource(mediaItem)
+                ProgressiveMediaSource.Factory(httpFactory).createMediaSource(mediaItem)
             )
-        } else {
-            val stream = online ?: TvOnlinePlay("", "direct", "Online stream")
-            val builder = PlayerMediaItem.Builder().setUri(stream.url)
-            when (stream.kind) {
-                "hls" -> builder.setMimeType(MimeTypes.APPLICATION_M3U8)
-                "dash" -> builder.setMimeType(MimeTypes.APPLICATION_MPD)
-            }
-            player.setMediaSource(
-                DefaultMediaSourceFactory(dataSourceFactory).createMediaSource(builder.build())
-            )
+            player.prepare()
         }
-        player.prepare()
         if (startPosition > 1) {
             player.seekTo((startPosition * 1000).toLong())
         }
         player.addListener(object : Player.Listener {
             override fun onPlayerError(e: PlaybackException) {
-                error.value = "Playback error: ${e.errorCodeName}"
+                error.value = when (e.errorCodeName) {
+                    "ERROR_CODE_IO_NETWORK_CONNECTION_FAILED",
+                    "ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT" ->
+                        "Network problem while streaming. Check the server connection, then retry."
+                    else -> "Playback error: ${e.errorCodeName}"
+                }
+                preparing.value = false
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY) {
+                    error.value = null
+                    preparing.value = false
+                }
             }
         })
 
@@ -155,6 +162,7 @@ class TvPlayerViewModel(
             player.playWhenReady = hint.status == "playing"
             player.setPlaybackSpeed((hint.speed.takeIf { it > 0 } ?: 1.0).toFloat())
             player.volume = (hint.volume / 100f).coerceIn(0f, 1f)
+            if (item == null) attachOnlineSource(hint)
         } else {
             player.playWhenReady = true
             scope.launch {
@@ -179,6 +187,7 @@ class TvPlayerViewModel(
                     sessionId = session.id
                     lastRevision = session.revision
                     state.value = PlaybackReducer.reduce(null, session, runtime.store.deviceId)
+                    if (item == null) attachOnlineSource(session)
                 }.onFailure { error.value = it.message }
             }
         }
@@ -188,6 +197,36 @@ class TvPlayerViewModel(
                 syncPosition()
             }
         }
+    }
+
+    /**
+     * Online streams play through the NEXUS relay instead of the raw link:
+     * TVs often cannot reach foreign file hosts directly, and the relay also
+     * keeps authentication and Range/seek handling consistent.
+     */
+    private fun attachOnlineSource(session: SessionState) {
+        val url = session.online?.url ?: online?.url ?: return
+        if (url.isBlank()) return
+        val kind = session.online?.kind ?: online?.kind ?: "direct"
+        preparing.value = true
+        val builder = PlayerMediaItem.Builder()
+            .setUri(android.net.Uri.parse(runtime.config.sessionOnlineStream(session.id)))
+        when (kind) {
+            "hls" -> builder.setMimeType(MimeTypes.APPLICATION_M3U8)
+            "dash" -> builder.setMimeType(MimeTypes.APPLICATION_MPD)
+        }
+        player.setMediaSource(
+            DefaultMediaSourceFactory(httpFactory).createMediaSource(builder.build())
+        )
+        player.prepare()
+    }
+
+    /** Try the same source again after a playback error. */
+    fun retry() {
+        error.value = null
+        preparing.value = true
+        player.prepare()
+        player.play()
     }
 
     /** Feed a WebSocket frame into the player. Only frames for this TV are used. */
@@ -222,10 +261,19 @@ class TvPlayerViewModel(
         }
         player.volume = (incoming.volume / 100f).coerceIn(0f, 1f)
         player.setPlaybackSpeed((incoming.speed.takeIf { it > 0 } ?: 1.0).toFloat())
+        // Subtitle and aspect commands from the phone are applied, not just
+        // recorded: index maps to the matching subtitle language.
         if (incoming.subtitleIndex < 0) {
             val params = trackSelector.buildUponParameters()
                 .setRendererDisabled(C.TRACK_TYPE_TEXT, true)
             trackSelector.parameters = params.build()
+        } else if (item != null) {
+            item.subtitles.getOrNull(incoming.subtitleIndex)?.let { track ->
+                val params = trackSelector.buildUponParameters()
+                    .setRendererDisabled(C.TRACK_TYPE_TEXT, false)
+                params.setPreferredTextLanguage(track.language ?: "und")
+                trackSelector.parameters = params.build()
+            }
         }
     }
 
@@ -287,7 +335,9 @@ class TvPlayerViewModel(
         val position = player.currentPosition / 1000.0
         if (kotlin.math.abs(position - lastSentPosition) < 5) return
         lastSentPosition = position
-        send("SEEK", position = position)
+        // PROGRESS keeps the server position fresh without touching the
+        // status or polluting the watch history / audit trail.
+        send("PROGRESS", position = position)
     }
 
     private fun send(
@@ -448,6 +498,33 @@ fun TvPlayerScreen(
             onRelease = { it.player = null },
             modifier = Modifier.fillMaxSize(),
         )
+
+        // Always-visible error card. Playback errors used to live inside the
+        // auto-hiding controls, so failures showed as a silent black screen.
+        if (errorText != null) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .fillMaxWidth()
+                    .padding(horizontal = 120.dp)
+                    .background(Color(0xE6140A0B), RoundedCornerShape(16.dp))
+                    .padding(28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text("Playback problem", color = Color(0xFFFF8A8A),
+                     fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(8.dp))
+                Text(errorText ?: "", color = NexusText, fontSize = 15.sp,
+                     modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(18.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Box(Modifier.focusRequester(controlsFocus)) {
+                        TvButton("Retry", primary = true) { viewModel.retry() }
+                    }
+                    TvButton("Back") { onExit() }
+                }
+            }
+        }
 
         if (controlsVisible) {
             Column(

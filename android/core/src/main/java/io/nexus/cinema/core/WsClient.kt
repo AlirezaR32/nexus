@@ -36,6 +36,12 @@ enum class WsStatus { Idle, Connecting, Open, Closed, Failed }
  * Authenticated playback channel. The access token travels in the
  * `Authorization` header, never in the URL. Reconnection uses exponential
  * backoff and the server sends a `resume` snapshot after every reconnect.
+ *
+ * Keepalive: the server closes sockets that stay silent for a few minutes and
+ * protocol-level pings (OkHttp `pingInterval`) do NOT count as activity there.
+ * We therefore send an app-level `{"type":"ping"}` every 30 s - this is what
+ * keeps the TV's command channel alive, and it makes the phone show a real
+ * "TV online" state on the server side.
  */
 class WsClient(
     private val config: CinemaConfig,
@@ -57,18 +63,29 @@ class WsClient(
     private val running = AtomicBoolean(false)
     private var socket: WebSocket? = null
     private var reconnectJob: Job? = null
+    private var keepaliveJob: Job? = null
     private var attempt = 0
 
     fun start() {
         if (!active.compareAndSet(false, true)) return
         running.set(true)
         connect()
+        keepaliveJob?.cancel()
+        keepaliveJob = scope.launch {
+            while (isActive) {
+                delay(30_000)
+                if (running.get() && _status.value == WsStatus.Open) {
+                    sendPing()
+                }
+            }
+        }
     }
 
     fun stop() {
         active.set(false)
         running.set(false)
         reconnectJob?.cancel()
+        keepaliveJob?.cancel()
         socket?.close(1000, "client stopping")
         socket = null
         _status.value = WsStatus.Idle

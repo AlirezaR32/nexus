@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import html
 import os
 import urllib.parse
 from pathlib import Path
@@ -156,7 +157,7 @@ def art_response(row: CinemaMedia, kind: str = "poster") -> Response:
     from .library import art_file
     path = art_file(row, kind)
     if not path:
-        raise HTTPException(404, "No artwork")
+        return placeholder_art_response(row, kind)
     media_type = files_adapter.media_type(path)
     try:
         data = Path(path).read_bytes()
@@ -165,6 +166,94 @@ def art_response(row: CinemaMedia, kind: str = "poster") -> Response:
     return Response(content=data, media_type=media_type, headers={
         "Cache-Control": "private, max-age=86400",
         "X-Content-Type-Options": "nosniff"})
+
+
+# Deterministic pastel gradients for poster/backdrop placeholders so a library
+# without artwork still looks curated instead of full of broken images.
+_PLACEHOLDER_PALETTES = [
+    ("#1f2a44", "#3b4f7a"), ("#12312b", "#1f5c4d"), ("#31134a", "#55307c"),
+    ("#43170e", "#7a3b26"), ("#0f3038", "#20555f"), ("#38173c", "#6b2f72"),
+]
+
+
+def placeholder_art_response(row: CinemaMedia, kind: str = "poster") -> Response:
+    """An inline SVG fallback (title + year) when no artwork is available."""
+    title = (row.title or "?").strip()
+    year = str(row.year or "")
+    label = html.escape(title[:28], quote=True)
+    year = html.escape(year, quote=True)
+    hue = (row.id or 0) % len(_PLACEHOLDER_PALETTES)
+    top, bottom = _PLACEHOLDER_PALETTES[hue]
+    width, height = (1280, 720) if kind == "backdrop" else (500, 750)
+    font = 64 if kind == "backdrop" else 42
+    svg = (
+        f"<svg xmlns='http://www.w3.org/2000/svg' width='{width}' height='{height}' "
+        f"viewBox='0 0 {width} {height}'>"
+        f"<defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'>"
+        f"<stop offset='0' stop-color='{top}'/>"
+        f"<stop offset='1' stop-color='{bottom}'/></linearGradient></defs>"
+        f"<rect width='{width}' height='{height}' fill='url(#g)'/>"
+        f"<rect x='0' y='{height - 170}' width='{width}' height='170' fill='rgba(0,0,0,0.35)'/>"
+        f"<text x='50%' y='{height - 100}' text-anchor='middle' "
+        f"font-family='sans-serif' font-size='{font}' fill='#f4f6fb' "
+        f"textLength='{width - 100}' lengthAdjust='spacingAndGlyphs'>{label}</text>"
+        + (f"<text x='50%' y='{height - 50}' text-anchor='middle' "
+           f"font-family='sans-serif' font-size='{font // 2}' fill='#9fb2d8'>{year}</text>"
+           if year else "")
+        + "</svg>")
+    return Response(content=svg.encode("utf-8"), media_type="image/svg+xml",
+                    headers={"Cache-Control": "private, max-age=600",
+                             "X-Content-Type-Options": "nosniff"})
+
+
+def online_stream_response(session: "CinemaSessionRow", request: Request,
+                           head_only: bool = False) -> Response:
+    """Relay an online session's upstream stream through the server.
+
+    Devices (especially TVs) cannot always reach foreign file hosts directly -
+    the NEXUS host usually can, and if it cannot either the same error is
+    surfaced as an HTTP status instead of a dead player. Range requests pass
+    through so seeking works exactly like a direct stream.
+    """
+    from . import explorer
+    url = session.online_url or ""
+    if not url:
+        raise HTTPException(404, "This session is not an online stream")
+    range_header = request.headers.get("Range")
+    try:
+        upstream = explorer.open_stream(url, range_header)
+    except HTTPException:
+        raise
+    except Exception as e:  # never leak a bare traceback into the player
+        raise HTTPException(502, f"Upstream stream failed: {e}") from e
+
+    headers = {
+        "Accept-Ranges": "bytes" if upstream.accepts_ranges or upstream.status == 206 else "none",
+        "Cache-Control": "no-store",
+        "Content-Type": upstream.content_type,
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "sandbox; default-src 'none'; media-src 'self';",
+    }
+    content_range = upstream.content_range()
+    if content_range:
+        headers["Content-Range"] = content_range
+    length = upstream.content_length
+    if length:
+        headers["Content-Length"] = str(length)
+    status = upstream.status if upstream.status in (200, 206) else (206 if content_range else 200)
+
+    if head_only:
+        upstream.close()
+        return Response(status_code=status, headers=headers)
+
+    def relay():
+        try:
+            for chunk in upstream.iter_chunks(CHUNK):
+                yield chunk
+        finally:
+            upstream.close()
+
+    return StreamingResponse(relay(), status_code=status, headers=headers)
 
 
 async def remux_response(row: CinemaMedia, start_s: float = 0.0):

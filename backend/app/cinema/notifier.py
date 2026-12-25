@@ -70,5 +70,15 @@ class CinemaNotifier:
             return {uid: sum(len(s) for s in devices.values())
                     for uid, devices in self._conns.items()}
 
+    def connected_devices(self, user_id: int) -> set[str]:
+        """Device ids with at least one live WebSocket right now.
+
+        This is the only reliable "the TV is actually here" signal: a device
+        that has an open socket is running the app, anything else is offline
+        regardless of what its `last_seen_at` says.
+        """
+        with self._lock:
+            return set(self._conns.get(user_id, {}).keys())
+
 
 notifier = CinemaNotifier()

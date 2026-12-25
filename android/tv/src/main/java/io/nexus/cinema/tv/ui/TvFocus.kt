@@ -92,6 +92,7 @@ fun TvButton(
     text: String,
     modifier: Modifier = Modifier,
     primary: Boolean = false,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -99,11 +100,12 @@ fun TvButton(
     Box(
         modifier = modifier
             .onFocusChanged { focused = it.isFocused }
-            .focusable()
-            .clickable(onClick = onClick)
-            .scale(if (focused) 1.05f else 1f)
+            .focusable(enabled = enabled)
+            .clickable(enabled = enabled, onClick = onClick)
+            .scale(if (focused && enabled) 1.05f else 1f)
             .background(
                 when {
+                    !enabled -> Color(0xFF131722)
                     primary && focused -> NexusAccent
                     primary -> Color(0xFF123A3A)
                     focused -> Color(0xFF1B222D)
@@ -111,13 +113,17 @@ fun TvButton(
                 },
                 shape,
             )
-            .border(1.dp, if (focused) NexusAccent else Color(0xFF2A3140), shape)
+            .border(1.dp, if (focused && enabled) NexusAccent else Color(0xFF2A3140), shape)
             .padding(horizontal = 22.dp, vertical = 12.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text,
-            color = if (primary && focused) NexusBackground else Color(0xFFE6EAF2),
+            color = when {
+                !enabled -> Color(0xFF5A6377)
+                primary && focused -> NexusBackground
+                else -> Color(0xFFE6EAF2)
+            },
             fontSize = 15.sp,
             fontWeight = FontWeight.SemiBold,
         )

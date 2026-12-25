@@ -64,6 +64,21 @@ def files_preview(path: str):
     return files_adapter.preview(_p(path))
 
 
+class WriteIn(BaseModel):
+    path: str
+    content: str = Field(max_length=9 * 1024 * 1024)
+
+
+@router.post("/files/write")
+def files_write(body: WriteIn, request: Request):
+    """Save a text file edited in the Files 2.0 web editor."""
+    security.require_same_origin(request)
+    out = files_adapter.write_text(_p(body.path), body.content)
+    audit_action(request, "files.write", target=out["path"][:256],
+                 detail=f"{out['size']} bytes via {out['via']}")
+    return out
+
+
 @router.get("/files/download")
 def files_download(path: str, request: Request,
                    user=Depends(security.current_user)):

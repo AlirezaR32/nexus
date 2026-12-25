@@ -108,6 +108,11 @@ class FakeAria2:
         if method == "aria2.removeDownloadResult":
             self.items.pop(params[0], None)
             return "OK"
+        if method == "aria2.purgeDownloadResult":
+            for gid in [g for g, i in self.items.items()
+                        if i["status"] in ("complete", "error", "removed")]:
+                self.items.pop(gid, None)
+            return "OK"
         if method == "aria2.changeOption":
             self.items[params[0]]["options"].update(params[1])
             return "OK"
@@ -281,3 +286,159 @@ def test_pause_resume_roundtrip(sc, aria2):
     assert aria2.status_of(gid) == "paused"
     assert sc.post("/api/downloads/resume", json={"gid": gid}).status_code == 200
     assert aria2.status_of(gid) == "waiting"
+
+
+# ------------------------------------------------------------------ history --
+
+def _finish(aria2, gid: str, *, status: str = "complete",
+            done: int = 4096, total: int = 4096, error: str = "") -> None:
+    """Drive a fake download into a terminal state, like a real aria2 would."""
+    item = aria2.items[gid]
+    item["status"] = status
+    item["completedLength"] = str(done)
+    item["totalLength"] = str(total)
+    item["errorMessage"] = error
+    item["errorCode"] = "1" if status == "error" else ""
+
+
+def _hist_for(sc, url: str) -> list[dict]:
+    body = sc.get("/api/downloads/history", params={"q": url, "limit": 50}).json()
+    return [i for i in body["items"] if i["url"] == url]
+
+
+def test_completed_download_is_harvested_once(sc, aria2):
+    url = _unique_url("hist1")
+    gid = sc.post("/api/downloads/add-one",
+                  json={"urls": url, "dir": _media_dir(), "title": "history one"}).json()["gid"]
+    _finish(aria2, gid)
+
+    sc.get("/api/downloads")  # poll harvests terminal states
+    rows = _hist_for(sc, url)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["status"] == "complete"
+    assert row["size"] == 4096 and row["downloaded"] == 4096
+    assert row["name"] == "f.bin"
+    assert row["dir"] == _media_dir()
+    assert row["title"] == "history one"
+    assert row["started_at"] is not None and row["finished_at"]
+
+    # polling again must not duplicate the entry
+    sc.get("/api/downloads")
+    assert len(_hist_for(sc, url)) == 1
+
+
+def test_history_survives_clear_finished(sc, aria2):
+    url = _unique_url("hist2")
+    gid = sc.post("/api/downloads/add-one",
+                  json={"urls": url, "dir": _media_dir()}).json()["gid"]
+    _finish(aria2, gid)
+    sc.get("/api/downloads")
+
+    assert sc.post("/api/downloads/clear").status_code == 200
+    assert gid not in aria2.items, "clear purges the daemon result"
+    assert len(_hist_for(sc, url)) == 1, "history keeps what the queue forgets"
+
+
+def test_history_search_filter_and_stats(sc, aria2):
+    ok_url, bad_url = _unique_url("histok"), _unique_url("histbad")
+    gid_ok = sc.post("/api/downloads/add-one",
+                     json={"urls": ok_url, "dir": _media_dir()}).json()["gid"]
+    gid_bad = sc.post("/api/downloads/add-one",
+                      json={"urls": bad_url, "dir": _media_dir()}).json()["gid"]
+    _finish(aria2, gid_ok)
+    _finish(aria2, gid_bad, status="error", done=512,
+            error="connection timed out")
+
+    sc.get("/api/downloads")
+
+    all_rows = sc.get("/api/downloads/history",
+                      params={"q": "histok", "limit": 50}).json()["items"]
+    assert {r["url"] for r in all_rows} == {ok_url}
+
+    errs = sc.get("/api/downloads/history",
+                  params={"q": "histbad", "status": "error", "limit": 50}).json()["items"]
+    assert len(errs) == 1 and errs[0]["error"] == "connection timed out"
+    assert errs[0]["error_code"] == "1"
+
+    done_only = sc.get("/api/downloads/history",
+                       params={"q": "histbad", "status": "complete", "limit": 50}).json()
+    assert done_only["items"] == []
+
+    stats = sc.get("/api/downloads/history", params={"q": "histbad"}).json()["stats"]
+    assert stats["by_status"]["error"]["count"] == 1
+    assert stats["by_status"]["error"]["bytes"] == 512
+
+
+def test_history_retry_requeues_with_same_route(sc, aria2, monkeypatch):
+    from app import config
+    monkeypatch.setattr(config, "DOWNLOAD_PROXY_URL", "http://127.0.0.1:10899")
+    url = _unique_url("histretry")
+    gid = sc.post("/api/downloads/add-one",
+                  json={"urls": url, "dir": _media_dir(), "route": "vpn"}).json()["gid"]
+    _finish(aria2, gid)
+    sc.get("/api/downloads")
+    row = _hist_for(sc, url)[0]
+
+    r = sc.post("/api/downloads/history/retry", json={"id": row["id"]})
+    assert r.status_code == 200, r.text
+    new_gid = r.json()["gid"]
+    assert new_gid != gid
+    assert r.json()["route"] == "vpn"
+    assert aria2.options_of(new_gid).get("all-proxy") == "http://127.0.0.1:10899"
+
+    listing = sc.get("/api/downloads").json()
+    item = next(i for i in listing["items"] if i["gid"] == new_gid)
+    assert item["url"] == url
+
+    # while the re-added copy is still queued, a second retry must be refused
+    r2 = sc.post("/api/downloads/history/retry", json={"id": row["id"]})
+    assert r2.status_code == 409
+
+
+def test_history_retry_without_link_is_refused(sc, aria2):
+    row = sc.get("/api/downloads/history", params={"limit": 1}).json()
+    if not row["items"]:
+        pytest.skip("no history rows yet")
+    # every harvested row in this suite carries its url; a link-less entry is
+    # only possible for exotic sources, so exercise the guard directly
+    from app.db import SessionLocal
+    from app.telegram.models import DownloadHistory
+    with SessionLocal() as db:
+        bare = DownloadHistory(gid=f"bare-{secrets.token_hex(4)}", url="")
+        db.add(bare)
+        db.commit()
+        bare_id = bare.id
+    assert sc.post("/api/downloads/history/retry",
+                   json={"id": bare_id}).status_code == 400
+
+
+def test_history_delete_and_clear(sc, aria2):
+    url = _unique_url("histdel")
+    gid = sc.post("/api/downloads/add-one",
+                  json={"urls": url, "dir": _media_dir()}).json()["gid"]
+    _finish(aria2, gid, status="removed")
+    sc.get("/api/downloads")
+    row = _hist_for(sc, url)[0]
+
+    assert sc.post("/api/downloads/history/delete", json={"id": row["id"]}).status_code == 200
+    assert _hist_for(sc, url) == []
+    assert sc.post("/api/downloads/history/delete", json={"id": row["id"]}).status_code == 404
+
+
+def test_history_export_csv(sc, aria2):
+    url = _unique_url("histcsv")
+    gid = sc.post("/api/downloads/add-one",
+                  json={"urls": url, "dir": _media_dir()}).json()["gid"]
+    _finish(aria2, gid)
+    sc.get("/api/downloads")
+
+    r = sc.get("/api/downloads/history/export", params={"q": url})
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("text/csv")
+    assert "attachment" in r.headers.get("content-disposition", "")
+    lines = r.text.strip().splitlines()
+    assert lines[0].startswith("finished_at,status,name")
+    assert any(url in line for line in lines[1:])
+    ok_row = next(line for line in lines[1:] if url in line)
+    assert ok_row.split(",")[1] == "complete"

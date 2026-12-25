@@ -24,7 +24,8 @@ type Me = { username: string; role: string };
 const VALID: Route[] = NAV.map((n) => n.id);
 
 function routeFromHash(): Route {
-  const h = location.hash.replace(/^#\/?/, "") as Route;
+  /* tolerate deep links like #/files?path=/srv/media — route id is before "?" */
+  const h = location.hash.replace(/^#\/?/, "").split("?")[0] as Route;
   return VALID.includes(h) ? h : "overview";
 }
 

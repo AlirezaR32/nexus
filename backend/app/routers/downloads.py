@@ -2,10 +2,14 @@
 
 Web and Telegram share this queue. aria2 runs locally; its secret never leaves
 the server. v1.2 adds route metadata, duplicate prevention, priority, per-download
-speed limits, retry and route changes.
+speed limits, retry and route changes. v1.4 adds a permanent download history:
+terminal-state downloads are harvested once into download_history and survive
+daemon restarts, purges and 'Clear finished'.
 """
 from __future__ import annotations
 
+import csv
+import io
 import json
 import os
 import urllib.error
@@ -13,14 +17,15 @@ import urllib.parse
 import urllib.request
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 
 from .. import config, security
 from ..adapters import files as files_adapter
 from ..audit import audit_action
 from ..db import SessionLocal
-from ..telegram.models import DownloadMeta
+from ..telegram.models import DownloadHistory, DownloadMeta
 from ..telegram.service import default_download_route
 from ..telegram.vpnproxy import vpn_proxy
 
@@ -186,6 +191,58 @@ def _shape(item: dict, fallback: str, meta: DownloadMeta | None = None) -> dict:
             "created_at": meta.created_at.isoformat() if meta and meta.created_at else None}
 
 
+def _harvest_history() -> int:
+    """Copy terminal-state downloads into the permanent history (once per gid).
+
+    Called from the polled queue endpoint and the history endpoint, so history
+    builds no matter which page is open. aria2 reports stopped results until a
+    purge/restart; everything we see here is recorded, everything we recorded
+    once is skipped by the unique gid constraint.
+    """
+    try:
+        stopped = _rpc("aria2.tellStopped", [0, 400]) or []
+    except HTTPException:
+        return 0
+    recorded = 0
+    for item in stopped:
+        gid = (item.get("gid") or "")[:64]
+        status = item.get("status") or ""
+        if not gid or status not in ("complete", "error", "removed"):
+            continue
+        try:
+            with SessionLocal() as db:
+                if db.scalar(select(DownloadHistory.id).where(
+                        DownloadHistory.gid == gid)) is not None:
+                    continue
+                meta = db.scalar(select(DownloadMeta).where(
+                    DownloadMeta.gid == gid))
+                flist = item.get("files") or []
+                fpath = (flist[0].get("path") or "") if flist else ""
+                db.add(DownloadHistory(
+                    gid=gid,
+                    url=_item_url(item) or (meta.url if meta else ""),
+                    name=_name(item)[:512],
+                    dir=item.get("dir") or (meta.dir if meta else ""),
+                    path=fpath,
+                    size=int(item.get("totalLength") or 0),
+                    downloaded=int(item.get("completedLength") or 0),
+                    status=status,
+                    error=(item.get("errorMessage") or "").strip()[:2000],
+                    error_code=str(item.get("errorCode") or "")[:16],
+                    route=meta.route if meta else "direct",
+                    added_by=(meta.added_by if meta else "web")[:64],
+                    title=(meta.title if meta else "")[:256],
+                    started_at=meta.created_at if meta else None,
+                ))
+                db.commit()
+                recorded += 1
+        except Exception:
+            # History must never break the queue: skip this gid, it will be
+            # retried on the next poll while aria2 still reports the result.
+            continue
+    return recorded
+
+
 def _queue() -> list[dict]:
     metas = {}
     with SessionLocal() as db:
@@ -214,6 +271,7 @@ def downloads_list():
                 dirs.append(full)
     except OSError:
         pass
+    _harvest_history()
     return {"engine": {"version": (_rpc("aria2.getVersion") or {}).get("version"),
                        "rpc": config.ARIA2_RPC, "dir": config.ARIA2_DIR,
                        "limit": int(opt.get("max-overall-download-limit") or 0),
@@ -476,3 +534,162 @@ def downloads_route(body: RouteIn, request: Request):
                  detail=f"{body.route} new_gid={gid}")
     return {"ok": True, "gid": gid, "route": body.route,
             "note": "aria2 issued a new GID"}
+
+
+# ---------- permanent download history (v1.4) ----------
+
+def _hist_row(r: DownloadHistory) -> dict:
+    return {"id": r.id, "gid": r.gid, "url": r.url, "name": r.name or r.title
+            or (os.path.basename(r.url) if r.url else r.gid),
+            "title": r.title, "dir": r.dir, "path": r.path,
+            "size": r.size, "downloaded": r.downloaded, "status": r.status,
+            "error": r.error, "error_code": r.error_code, "route": r.route,
+            "added_by": r.added_by,
+            "started_at": r.started_at.isoformat() if r.started_at else None,
+            "finished_at": r.finished_at.isoformat() if r.finished_at else None}
+
+
+HIST_STATUSES = ("complete", "error", "removed")
+
+
+@router.get("/history")
+def downloads_history(q: str = "", status: str = "",
+                      limit: int = 200, offset: int = 0):
+    """Searchable, paged permanent history + aggregate stats."""
+    _harvest_history()
+    limit = max(1, min(limit, 500))
+    offset = max(0, offset)
+    with SessionLocal() as db:
+        stmt = select(DownloadHistory)
+        count_stmt = select(func.count(DownloadHistory.id))
+        if status in HIST_STATUSES:
+            stmt = stmt.where(DownloadHistory.status == status)
+            count_stmt = count_stmt.where(DownloadHistory.status == status)
+        if q.strip():
+            like = f"%{q.strip()[:120]}%"
+            cond = or_(DownloadHistory.name.ilike(like),
+                       DownloadHistory.title.ilike(like),
+                       DownloadHistory.url.ilike(like),
+                       DownloadHistory.dir.ilike(like))
+            stmt = stmt.where(cond)
+            count_stmt = count_stmt.where(cond)
+        total = db.scalar(count_stmt) or 0
+        rows = db.scalars(stmt.order_by(DownloadHistory.finished_at.desc())
+                          .offset(offset).limit(limit)).all()
+        stat_rows = db.execute(
+            select(DownloadHistory.status,
+                   func.count(DownloadHistory.id),
+                   func.coalesce(func.sum(DownloadHistory.downloaded), 0))
+            .group_by(DownloadHistory.status)).all()
+    by_status = {s: {"count": c, "bytes": int(b)} for s, c, b in stat_rows}
+    return {"items": [_hist_row(r) for r in rows], "total": total,
+            "limit": limit, "offset": offset,
+            "stats": {"all": sum(v["count"] for v in by_status.values()),
+                      "bytes": sum(v["bytes"] for v in by_status.values()),
+                      "by_status": by_status}}
+
+
+class HistIdIn(BaseModel):
+    id: int = Field(ge=1, le=10**9)
+
+
+@router.post("/history/delete")
+def history_delete(body: HistIdIn, request: Request):
+    security.require_same_origin(request)
+    with SessionLocal() as db:
+        row = db.scalar(select(DownloadHistory).where(DownloadHistory.id == body.id))
+        if row is None:
+            raise HTTPException(404, "History entry not found")
+        gid = row.gid
+        db.delete(row)
+        db.commit()
+    # drop the daemon result too, or the next poll would re-harvest the entry
+    try:
+        _rpc("aria2.removeDownloadResult", [gid])
+    except HTTPException:
+        pass
+    audit_action(request, "downloads.history_delete", target=str(body.id))
+    return {"ok": True}
+
+
+@router.post("/history/clear")
+def history_clear(request: Request):
+    security.require_same_origin(request)
+    # purge daemon results first so harvest cannot resurrect the rows
+    try:
+        _rpc("aria2.purgeDownloadResult")
+    except HTTPException:
+        pass
+    with SessionLocal() as db:
+        n = db.query(DownloadHistory).delete()
+        db.commit()
+    audit_action(request, "downloads.history_clear", detail=f"{n} rows")
+    return {"ok": True, "deleted": n}
+
+
+class HistRetryIn(BaseModel):
+    id: int = Field(ge=1, le=10**9)
+    route: str | None = Field(default=None, pattern="^(direct|vpn|default)?$")
+
+
+@router.post("/history/retry")
+def history_retry(body: HistRetryIn, request: Request):
+    """Re-download a finished item from history using its stored url/dir/route."""
+    security.require_same_origin(request)
+    with SessionLocal() as db:
+        row = db.scalar(select(DownloadHistory).where(DownloadHistory.id == body.id))
+        if row is None:
+            raise HTTPException(404, "History entry not found")
+        if not row.url:
+            raise HTTPException(400, "This entry has no source link stored "
+                                     "(bit-torrent or link-less entry)")
+        url, target_dir, base_route = row.url, row.dir, row.route
+        added_by, title = row.added_by, row.title
+    dup = _find_duplicate(url)
+    if dup:
+        raise HTTPException(409, "This link is already in the queue")
+    route = _resolve_route(body.route or base_route)
+    if route == "vpn":
+        vpn_proxy.ensure()
+    gid = _add_uri(url, target_dir or config.ARIA2_DIR, route,
+                   added_by or "web:history", title or "")
+    audit_action(request, "downloads.history_retry", target=str(body.id),
+                 detail=f"new={gid} route={route}")
+    return {"ok": True, "gid": gid, "route": route}
+
+
+@router.get("/history/export")
+def history_export(q: str = "", status: str = ""):
+    """CSV export of the (optionally filtered) download history."""
+    _harvest_history()
+    with SessionLocal() as db:
+        stmt = select(DownloadHistory)
+        if status in HIST_STATUSES:
+            stmt = stmt.where(DownloadHistory.status == status)
+        if q.strip():
+            like = f"%{q.strip()[:120]}%"
+            stmt = stmt.where(or_(DownloadHistory.name.ilike(like),
+                                  DownloadHistory.title.ilike(like),
+                                  DownloadHistory.url.ilike(like),
+                                  DownloadHistory.dir.ilike(like)))
+        rows = db.scalars(stmt.order_by(DownloadHistory.finished_at.desc())
+                          .limit(20000)).all()
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["finished_at", "status", "name", "size_bytes", "downloaded_bytes",
+                "route", "added_by", "dir", "url", "error", "gid"])
+    for r in rows:
+        w.writerow([r.finished_at.isoformat() if r.finished_at else "",
+                    r.status, r.name or r.title, r.size, r.downloaded,
+                    r.route, r.added_by, r.dir, r.url, r.error, r.gid])
+    stamp = ""
+    try:
+        from ..db import now as _now
+        stamp = _now().strftime("%Y%m%d-%H%M%S")
+    except Exception:
+        stamp = "export"
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition":
+                 f'attachment; filename="nexus-download-history-{stamp}.csv"'})

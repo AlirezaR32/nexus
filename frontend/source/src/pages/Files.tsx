@@ -502,6 +502,9 @@ export default function Files() {
 
   /* ---------- previews ---------- */
   const [preview, setPreview] = useState<null | { kind: "image" | "text"; item: Item; path: string; content?: string; truncated?: boolean }>(null);
+  const [editing, setEditing] = useState(false);
+  const [editText, setEditText] = useState("");
+  const [saving, setSaving] = useState(false);
   const [playing, setPlaying] = useState<null | { item: Item; path: string; kind: "video" | "audio" }>(null);
 
   /* ---------- uploads ---------- */
@@ -528,20 +531,29 @@ export default function Files() {
   }, []);
 
   useEffect(() => {
-    /* boot: discover roots first, then land inside the first real root */
+    /* boot: discover roots first, then land inside the first real root.
+       A deep link (#/files?path=…) wins — used by Downloads history "open folder". */
     let initial = "/home";
+    const m = location.hash.match(/[?&]path=([^&]+)/);
+    if (m) {
+      try { initial = decodeURIComponent(m[1]); } catch { /* keep default */ }
+    }
     api
       .get<any>("/api/files/roots")
       .then((r) => {
         const rs = r.roots || ["/home"];
         setRoots(rs);
         setTrashPath(r.trash || "");
-        initial = rs[0] || "/home";
+        if (!m) initial = rs[0] || "/home";
       })
       .catch(() => setRoots(["/home"]))
       .finally(() => {
         history.replaceState({ fmPath: initial }, "");
         load(initial);
+        if (m) {
+          /* strip the consumed deep-link param so remounts start fresh */
+          history.replaceState({ fmPath: initial }, "", location.pathname + location.search + "#/files");
+        }
       });
   }, [load]);
 
@@ -735,6 +747,33 @@ export default function Files() {
         setPreview({ kind: "text", item: it, path: p, content: r.content, truncated: r.truncated });
       })
       .catch((e) => toast.push(e?.message || "preview failed", "danger"));
+  };
+
+  /* ---------- text editor (Files 2.0) ---------- */
+  const startEdit = () => {
+    if (!preview) return;
+    if (preview.truncated) {
+      toast.push("File is larger than the 64 KiB preview — editing only saves the shown part, so it stays read-only", "info");
+      return;
+    }
+    setEditText(preview.content ?? "");
+    setEditing(true);
+  };
+
+  const saveEdit = async () => {
+    if (!preview) return;
+    setSaving(true);
+    try {
+      await api.post("/api/files/write", { path: preview.path, content: editText });
+      toast.push("Saved", "ok");
+      setPreview({ ...preview, content: editText });
+      setEditing(false);
+      refresh();
+    } catch (e: any) {
+      toast.push(e?.message || "save failed", "danger");
+    } finally {
+      setSaving(false);
+    }
   };
 
   const toggleSel = (it: Item, additive = true) => {
@@ -1750,23 +1789,48 @@ export default function Files() {
       </Modal>
 
       {/* ---------- preview modal ---------- */}
-      <Modal open={!!preview} onClose={() => setPreview(null)} title={preview?.item?.name} wide>
+      <Modal open={!!preview} onClose={() => { setPreview(null); setEditing(false); }} title={preview?.item?.name} wide>
         {preview?.kind === "image" && (
           <img src={`/api/files/raw${qs({ path: preview.path })}`} alt={preview.item.name} className="mx-auto max-h-[60vh] w-auto rounded-lg" />
         )}
-        {preview?.kind === "text" && (
+        {preview?.kind === "text" && !editing && (
           <pre className="max-h-[60vh] overflow-auto rounded-lg bg-ink-950 p-3 font-mono text-[11px] leading-relaxed text-slate-300">
             {preview.content}
             {preview.truncated && "\n… (truncated at 64 KiB)"}
           </pre>
         )}
-        <div className="mt-3 flex justify-end gap-2">
-          <Button variant="ghost" onClick={() => { const p = preview!.path; const it = preview!.item; setPreview(null); if (it.type === "dir") navigate(p); }}>
-            Close
-          </Button>
-          <Button variant="primary" onClick={() => { downloadItem(preview!.item); }}>
-            <Icon name="download" size={13} /> Download
-          </Button>
+        {preview?.kind === "text" && editing && (
+          <textarea
+            value={editText}
+            onChange={(e) => setEditText(e.target.value)}
+            spellCheck={false}
+            className="h-[55vh] w-full resize-y rounded-lg border border-white/[0.08] bg-ink-950 p-3 font-mono text-[11.5px] leading-relaxed text-slate-200 outline-none focus:border-accent/40"
+          />
+        )}
+        <div className="mt-3 flex flex-wrap justify-end gap-2">
+          {preview?.kind === "text" && !editing && !preview.truncated && (
+            <Button variant="ghost" onClick={startEdit}>
+              <Icon name="edit" size={13} /> Edit
+            </Button>
+          )}
+          {editing && (
+            <>
+              <Button variant="ghost" onClick={() => setEditing(false)}>Cancel</Button>
+              <Button variant="primary" onClick={saveEdit} disabled={saving}>
+                {saving ? <Spinner /> : <Icon name="check" size={13} />} Save
+              </Button>
+            </>
+          )}
+          {!editing && (
+            <>
+              <Button variant="ghost" onClick={() => { const p = preview!.path; const it = preview!.item; setPreview(null); setEditing(false); if (it.type === "dir") navigate(p); }}>
+                Close
+              </Button>
+              <Button variant="primary" onClick={() => { downloadItem(preview!.item); }}>
+                <Icon name="download" size={13} /> Download
+              </Button>
+            </>
+          )}
         </div>
       </Modal>
 

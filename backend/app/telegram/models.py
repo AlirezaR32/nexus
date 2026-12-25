@@ -65,6 +65,34 @@ class DownloadMeta(Base):
     created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=_ts)
 
 
+class DownloadHistory(Base):
+    """Permanent download history.
+
+    aria2 forgets everything on restart and 'Clear finished' wipes both the
+    daemon results and DownloadMeta rows; this table is the durable record.
+    Rows are harvested once per gid when the download reaches a terminal state
+    (complete / error / removed) and survive daemon restarts and purges.
+    """
+    __tablename__ = "download_history"
+    __table_args__ = (UniqueConstraint("gid", name="uq_download_history_gid"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    gid: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    url: Mapped[str] = mapped_column(Text, default="")
+    name: Mapped[str] = mapped_column(String(512), default="")
+    dir: Mapped[str] = mapped_column(Text, default="")
+    path: Mapped[str] = mapped_column(Text, default="")
+    size: Mapped[int] = mapped_column(Integer, default=0)
+    downloaded: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(16), default="complete", index=True)
+    error: Mapped[str] = mapped_column(Text, default="")
+    error_code: Mapped[str] = mapped_column(String(16), default="")
+    route: Mapped[str] = mapped_column(String(16), default="direct")
+    added_by: Mapped[str] = mapped_column(String(64), default="web")
+    title: Mapped[str] = mapped_column(String(256), default="")
+    started_at: Mapped[dt.datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[dt.datetime] = mapped_column(DateTime, default=_ts, index=True)
+
+
 class Notification(Base):
     __tablename__ = "notifications"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)

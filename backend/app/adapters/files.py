@@ -135,6 +135,51 @@ def preview(path: str) -> dict:
     return {"path": path, "content": head.decode("utf-8", errors="replace"),
             "truncated": truncated, "encoding": "utf-8", "via": via}
 
+
+def write_text(path: str, content: str) -> dict:
+    """Save a text file edited in the web UI (Files 2.0 editor).
+
+    Same jail rules as everything else: path must resolve inside FILE_ROOTS,
+    secrets stay refused, and the write is atomic (tmp file + os.replace) so a
+    failed save never truncates the original. Privileged helper fallback when
+    the service user lacks rights, mirroring upload_stream().
+    """
+    rp = _resolve(path)
+    _check_secret(rp)
+    data = content.encode("utf-8")
+    if len(data) > config.EDIT_MAX_BYTES:
+        raise HTTPException(413, f"Text too large to save "
+                                 f"(cap {config.EDIT_MAX_BYTES // 2**20} MiB)")
+    free = free_bytes(rp)
+    if free is not None and free < config.UPLOAD_MIN_FREE_BYTES:
+        raise HTTPException(507, f"Insufficient free space "
+                                 f"({free / 2**20:.0f} MiB free)")
+    tmp = os.path.join(os.path.dirname(rp) or "/",
+                       f".nexus-edit-{uuid.uuid4().hex}.tmp")
+    try:
+        with open(tmp, "wb") as out:
+            out.write(data)
+        os.replace(tmp, rp)
+        return {"ok": True, "path": rp, "size": len(data), "via": "direct"}
+    except PermissionError as e:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        if not config.PRIVILEGED:
+            raise HTTPException(400, f"save failed: {e}") from e
+        r = helper.files_write(rp, data)
+        if r.rc != 0:
+            raise HTTPException(400, f"save failed: {r.err.strip()[:200]}") from e
+        return {"ok": True, "path": rp, "size": len(data), "via": "helper"}
+    except OSError as e:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise HTTPException(400, f"save failed: {e}") from e
+
+
 def mkdir(path: str) -> dict:
     rp = _resolve(path)
     try:

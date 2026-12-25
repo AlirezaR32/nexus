@@ -81,6 +81,8 @@ COMMAND_BLOCKLIST = [
 ]
 
 UPLOAD_MIN_FREE_BYTES = 200 * 1024 * 1024
+# Web editor save cap (Files 2.0): anything bigger should go through upload.
+EDIT_MAX_BYTES = 8 * 1024 * 1024
 PUBLIC_IP_TTL_S = 3600
 
 for _d in (DATA_DIR, TRASH_DIR, BACKUP_DIR, WORKSPACE):

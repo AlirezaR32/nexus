@@ -163,6 +163,27 @@ def files_move(body: TransferIn, request: Request):
     return out
 
 
+class TransferJobIn(BaseModel):
+    op: str = Field(pattern=r"^(copy|move)$")
+    paths: list[str] = Field(min_length=1, max_length=100)
+    dest_dir: str = Field(min_length=1, max_length=4096)
+
+
+@router.post("/files/transfer")
+def files_transfer_start(body: TransferJobIn, request: Request):
+    """Start a copy/move job and return its id; poll /files/transfer/{id}
+    for percent progress. Used by the Files page for every copy and move."""
+    security.require_same_origin(request)
+    user = getattr(request.state, "username", "")
+    return files_adapter.start_transfer(body.op, [_p(p) for p in body.paths],
+                                        _p(body.dest_dir), user=user)
+
+
+@router.get("/files/transfer/{job_id}")
+def files_transfer_status(job_id: str):
+    return files_adapter.get_transfer_job(job_id)
+
+
 _RANGE_CHUNK = 256 * 1024
 
 

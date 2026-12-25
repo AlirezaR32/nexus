@@ -513,6 +513,14 @@ export default function Files() {
   const uploadRef = useRef<HTMLInputElement>(null);
   const uploadSeq = useRef(0);
 
+  /* ---------- copy/move transfers (server job + polling -> real percent) ---------- */
+  const [transfers, setTransfers] = useState<{ id: number; label: string; op: "copy" | "move"; pct: number; state: "run" | "ok" | "err"; detail?: string; msg?: string }[]>([]);
+  const [transferOpen, setTransferOpen] = useState(true);
+  const transferSeq = useRef(0);
+  const transferTimers = useRef<number[]>([]);
+  const refreshRef = useRef<() => void>(() => {});
+  useEffect(() => () => { transferTimers.current.forEach((t) => clearTimeout(t)); }, []);
+
   const load = useCallback(async (p: string) => {
     setLoading(true);
     setErr(null);
@@ -855,20 +863,18 @@ export default function Files() {
       },
     });
 
+  const dispatchDest = (op: "copy" | "move", paths: string[], dest: string) => {
+    setSelection(new Set());
+    void startTransfer(op, paths, dest);
+  };
+
   const askDest = (title: string, paths: string[], op: "copy" | "move") =>
     setDestBox({
       title,
       paths,
-      onOk: async (dest) => {
-        try {
-          const r = await api.post<any>("/api/files/batch", { op, paths, dest_dir: dest });
-          toast.push(`${op === "copy" ? "Copied" : "Moved"} ${r.done}/${r.total}`, r.ok ? "ok" : "info");
-          setSelection(new Set());
-          if (clip?.op === "cut" && op === "move" && dest === path) setClip(null);
-          load(path);
-        } catch (e: any) {
-          toast.push(e?.message || `${op} failed`, "danger");
-        }
+      onOk: (dest) => {
+        if (clip?.op === "cut" && op === "move" && dest === path) setClip(null);
+        dispatchDest(op, paths, dest);
       },
     });
 
@@ -902,20 +908,63 @@ export default function Files() {
 
   const askDestForPaste = () => {
     if (!clip) return;
+    const op = clip.op === "copy" ? "copy" : "move";
+    const paths = clip.paths;
     setDestBox({
-      title: clip.op === "copy" ? `Paste ${clip.paths.length} item(s) — copy` : `Paste ${clip.paths.length} item(s) — move`,
-      paths: clip.paths,
-      onOk: async (dest) => {
-        try {
-          const r = await api.post<any>("/api/files/batch", { op: clip.op === "copy" ? "copy" : "move", paths: clip.paths, dest_dir: dest });
-          toast.push(`Pasted ${r.done}/${r.total} into ${baseName(dest)}`, r.ok ? "ok" : "info");
-          if (clip.op === "cut") setClip(null);
-          load(path);
-        } catch (e: any) {
-          toast.push(e?.message || "paste failed", "danger");
-        }
+      title: clip.op === "copy" ? `Paste ${paths.length} item(s) — copy` : `Paste ${paths.length} item(s) — move`,
+      paths,
+      onOk: (dest) => {
+        if (clip.op === "cut") setClip(null);
+        dispatchDest(op, paths, dest);
       },
     });
+  };
+
+  /* ---------- copy / move with live percent (server job polling) ---------- */
+  const patchTransfer = (id: number, patch: Partial<{ pct: number; state: "run" | "ok" | "err"; detail?: string; msg?: string }>) =>
+    setTransfers((t) => t.map((x) => (x.id === id ? { ...x, ...patch } : x)));
+
+  const startTransfer = async (op: "copy" | "move", paths: string[], dest: string) => {
+    if (!paths.length) return;
+    const id = ++transferSeq.current;
+    const label = paths.length === 1 ? baseName(paths[0]) : `${paths.length} items`;
+    setTransfers((t) => [...t, { id, label, op, pct: 0, state: "run", detail: "starting..." }]);
+    setTransferOpen(true);
+    const poll = async (jobId: string) => {
+      try {
+        const j = await api.get<any>(`/api/files/transfer/${encodeURIComponent(jobId)}`);
+        const detail = j.total_bytes > 0
+          ? `${bytes(j.done_bytes)} of ${bytes(j.total_bytes)}${j.current ? ` - ${j.current}` : ""}`
+          : j.current ? `working on ${j.current}...` : undefined;
+        if (j.status === "running") {
+          patchTransfer(id, { pct: j.pct ?? 0, state: "run", detail });
+          transferTimers.current.push(window.setTimeout(() => void poll(jobId), 500));
+          return;
+        }
+        if (j.status === "error") {
+          patchTransfer(id, { pct: j.pct ?? 0, state: "err", detail, msg: j.error || `${op} failed` });
+          toast.push(j.error || `${op} failed`, "danger");
+          refreshRef.current();
+          return;
+        }
+        const results: any[] = j.results || [];
+        const ok = results.filter((r) => r.ok).length;
+        const total = j.total_items || paths.length;
+        const failMsg = results.find((r) => !r.ok)?.error;
+        patchTransfer(id, { pct: 100, state: ok > 0 ? "ok" : "err", detail: `${ok}/${total} item(s)`, msg: ok === total ? undefined : failMsg });
+        toast.push(`${op === "copy" ? "Copied" : "Moved"} ${ok}/${total}`, ok === total ? "ok" : "info");
+        refreshRef.current();
+      } catch (e: any) {
+        patchTransfer(id, { state: "err", msg: e?.message || "progress lost" });
+      }
+    };
+    try {
+      const job = await api.post<any>("/api/files/transfer", { op, paths, dest_dir: dest });
+      void poll(job.id);
+    } catch (e: any) {
+      patchTransfer(id, { state: "err", msg: e?.message || `${op} failed` });
+      toast.push(e?.message || `${op} failed`, "danger");
+    }
   };
 
   const downloadItem = (it: Item) => {
@@ -991,6 +1040,8 @@ export default function Files() {
       xhr.send(fd);
     });
   };
+
+  useEffect(() => { refreshRef.current = refresh; }, [refresh]);
 
   /* ---------- keyboard shortcuts ---------- */
   useEffect(() => {
@@ -1658,41 +1709,85 @@ export default function Files() {
         </div>
       )}
 
-      {/* ---------- uploads panel ---------- */}
-      {uploads.length > 0 && uploadOpen && (
-        <div className="fixed bottom-3 left-3 z-40 w-72 rounded-xl border border-white/[0.1] bg-ink-850/95 shadow-panel backdrop-blur-xl">
-          <div className="flex items-center justify-between border-b border-white/[0.06] px-3 py-2">
-            <span className="text-[12px] font-medium text-slate-200">Uploads</span>
-            <div className="flex items-center gap-1">
-              <button className="rounded-md p-1 text-slate-500 hover:text-slate-200" title="Hide" onClick={() => setUploadOpen(false)}>
-                <Icon name="down" size={13} />
-              </button>
-              <button className="rounded-md p-1 text-slate-500 hover:text-danger" title="Clear list" onClick={() => setUploads([])}>
-                <Icon name="close" size={13} />
-              </button>
-            </div>
-          </div>
-          <div className="max-h-56 space-y-2 overflow-y-auto p-3">
-            {uploads.slice(-8).map((u) => (
-              <div key={u.id}>
-                <div className="flex items-center justify-between gap-2 text-[11.5px]">
-                  <span className="min-w-0 truncate text-slate-300">{u.name}</span>
-                  <span className={cn("shrink-0 text-2xs", u.state === "ok" ? "text-good" : u.state === "err" ? "text-danger" : "text-slate-500")}>
-                    {u.state === "ok" ? "done" : u.state === "err" ? "failed" : `${u.pct}%`}
-                  </span>
+      {/* ---------- transfers + uploads panel ---------- */}
+      {(transfers.length > 0 || uploads.length > 0) && (
+        <div className="fixed bottom-3 left-3 z-40 flex w-72 max-w-[calc(100vw-1.5rem)] flex-col gap-2">
+          {transfers.length > 0 && (transferOpen ? (
+            <div className="rounded-xl border border-white/[0.1] bg-ink-850/95 shadow-panel backdrop-blur-xl">
+              <div className="flex items-center justify-between border-b border-white/[0.06] px-3 py-2">
+                <span className="text-[12px] font-medium text-slate-200">Copy / Move</span>
+                <div className="flex items-center gap-1">
+                  <button className="rounded-md p-1 text-slate-500 hover:text-slate-200" title="Hide" onClick={() => setTransferOpen(false)}>
+                    <Icon name="down" size={13} />
+                  </button>
+                  <button className="rounded-md p-1 text-slate-500 hover:text-danger" title="Clear finished" onClick={() => setTransfers((t) => t.filter((x) => x.state === "run"))}>
+                    <Icon name="close" size={13} />
+                  </button>
                 </div>
-                <Meter value={u.pct} tone={u.state === "err" ? "danger" : "accent"} height={3} />
-                {u.msg && <div className="mt-0.5 truncate text-2xs text-danger/80">{u.msg}</div>}
               </div>
-            ))}
-          </div>
+              <div className="max-h-56 space-y-2 overflow-y-auto p-3">
+                {transfers.slice(-8).map((t) => (
+                  <div key={t.id}>
+                    <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                      <span className="min-w-0 truncate text-slate-300">
+                        <span className="mr-1 text-slate-500">{t.op === "copy" ? "Copy" : "Move"}</span>
+                        {t.label}
+                      </span>
+                      <span className={cn("shrink-0 text-2xs", t.state === "ok" ? "text-good" : t.state === "err" ? "text-danger" : "text-slate-500")}>
+                        {t.state === "ok" ? "done" : t.state === "err" ? "failed" : `${t.pct}%`}
+                      </span>
+                    </div>
+                    <Meter value={t.pct} tone={t.state === "err" ? "danger" : "accent"} height={3} />
+                    {(t.msg || t.detail) && (
+                      <div className={cn("mt-0.5 truncate text-2xs", t.state === "err" ? "text-danger/80" : "text-slate-500")}>
+                        {t.msg || t.detail}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <button className="self-start rounded-full border border-white/[0.1] bg-ink-850/95 px-3 py-2 text-[12px] text-slate-300 shadow-panel" onClick={() => setTransferOpen(true)}>
+              <Icon name="copy" size={13} className="mr-1 inline" />
+              Copy / Move ({transfers.filter((t) => t.state === "run").length} active)
+            </button>
+          ))}
+          {uploads.length > 0 && (uploadOpen ? (
+            <div className="rounded-xl border border-white/[0.1] bg-ink-850/95 shadow-panel backdrop-blur-xl">
+              <div className="flex items-center justify-between border-b border-white/[0.06] px-3 py-2">
+                <span className="text-[12px] font-medium text-slate-200">Uploads</span>
+                <div className="flex items-center gap-1">
+                  <button className="rounded-md p-1 text-slate-500 hover:text-slate-200" title="Hide" onClick={() => setUploadOpen(false)}>
+                    <Icon name="down" size={13} />
+                  </button>
+                  <button className="rounded-md p-1 text-slate-500 hover:text-danger" title="Clear list" onClick={() => setUploads([])}>
+                    <Icon name="close" size={13} />
+                  </button>
+                </div>
+              </div>
+              <div className="max-h-56 space-y-2 overflow-y-auto p-3">
+                {uploads.slice(-8).map((u) => (
+                  <div key={u.id}>
+                    <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                      <span className="min-w-0 truncate text-slate-300">{u.name}</span>
+                      <span className={cn("shrink-0 text-2xs", u.state === "ok" ? "text-good" : u.state === "err" ? "text-danger" : "text-slate-500")}>
+                        {u.state === "ok" ? "done" : u.state === "err" ? "failed" : `${u.pct}%`}
+                      </span>
+                    </div>
+                    <Meter value={u.pct} tone={u.state === "err" ? "danger" : "accent"} height={3} />
+                    {u.msg && <div className="mt-0.5 truncate text-2xs text-danger/80">{u.msg}</div>}
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <button className="self-start rounded-full border border-white/[0.1] bg-ink-850/95 px-3 py-2 text-[12px] text-slate-300 shadow-panel" onClick={() => setUploadOpen(true)}>
+              <Icon name="upload" size={13} className="mr-1 inline" />
+              Uploads ({uploads.filter((u) => u.state === "run").length} active)
+            </button>
+          ))}
         </div>
-      )}
-      {uploads.length > 0 && !uploadOpen && (
-        <button className="fixed bottom-3 left-3 z-40 rounded-full border border-white/[0.1] bg-ink-850/95 px-3 py-2 text-[12px] text-slate-300 shadow-panel" onClick={() => setUploadOpen(true)}>
-          <Icon name="upload" size={13} className="mr-1 inline" />
-          Uploads ({uploads.filter((u) => u.state === "run").length} active)
-        </button>
       )}
 
       {/* ---------- prompt dialog ---------- */}

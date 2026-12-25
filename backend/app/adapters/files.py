@@ -11,6 +11,7 @@ import re
 import shutil
 import stat as statmod
 import subprocess
+import threading
 import time
 import uuid
 import zipfile
@@ -237,25 +238,55 @@ def delete(path: str) -> dict:
     except OSError as e:
         raise HTTPException(400, f"delete failed: {e}") from e
 
+def _same_device(a: str, b: str) -> bool:
+    try:
+        return os.stat(a).st_dev == os.stat(b).st_dev
+    except OSError:
+        return False
+
+def _remove_path(p: str) -> None:
+    if os.path.isdir(p) and not os.path.islink(p):
+        shutil.rmtree(p)
+    else:
+        os.unlink(p)
+
+def _safe_move(src: str, target: str) -> None:
+    """Move src to target. Same filesystem: one atomic rename. Different
+    filesystems: copy into a hidden temp name next to the target, rename the
+    finished copy into place, then remove the source. A failed or interrupted
+    copy leaves the source untouched and no partial or duplicate item behind."""
+    parent = os.path.dirname(target.rstrip("/")) or "/"
+    if _same_device(src, parent):
+        os.rename(src, target)
+        return
+    tmp = os.path.join(parent, f".nexus-move-{uuid.uuid4().hex}.tmp")
+    try:
+        if os.path.islink(src):
+            os.symlink(os.readlink(src), tmp)
+        elif os.path.isdir(src):
+            shutil.copytree(src, tmp, symlinks=True)
+        else:
+            shutil.copy2(src, tmp)
+        os.rename(tmp, target)
+    except OSError:
+        _drop_path(tmp)
+        raise
+    try:
+        _remove_path(src)
+    except OSError:
+        # keep the source and drop the new copy so nothing is duplicated
+        _drop_path(target)
+        raise
+
 def _direct_delete(rp: str) -> str:
     stamp = time.strftime("%Y%m%d-%H%M%S")
     trash_name = f"{stamp}-{uuid.uuid4().hex[:6]}-{os.path.basename(rp)}"
-    trash_path = config.TRASH_DIR / trash_name
     try:
-        shutil.move(rp, str(trash_path))
-    except OSError as e:
-        if "Invalid cross-device link" in str(e) or getattr(e, "errno", None) == 18:
-            try:
-                if os.path.isdir(rp) and not os.path.islink(rp):
-                    shutil.copytree(rp, str(trash_path), symlinks=True)
-                    shutil.rmtree(rp)
-                else:
-                    shutil.copy2(rp, str(trash_path))
-                    os.unlink(rp)
-            except OSError as e2:
-                raise OSError(f"delete failed: {e2}") from e2
-        else:
-            raise
+        config.TRASH_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    trash_path = config.TRASH_DIR / trash_name
+    _safe_move(rp, str(trash_path))
     return trash_path
 
 def chmod(path: str, mode: str) -> dict:
@@ -441,6 +472,298 @@ def move(path: str, dest_dir: str) -> dict:
         return {"ok": True, "path": target, "via": "helper"}
     except OSError as e:
         raise HTTPException(400, f"move failed: {e}") from e
+
+# ------------------------------------------------------- transfer jobs ------
+# Copy/move of big files can take a long time. POST /api/files/transfer starts
+# a background job and returns its id; the UI polls /api/files/transfer/{id}
+# to show a real percent and byte counter.
+
+_JOB_CHUNK = 8 * 1024 * 1024
+_JOB_KEEP_S = 3600          # finished jobs stay pollable for 1 hour
+_JOB_MAX = 200
+
+_jobs_lock = threading.Lock()
+_jobs: dict[str, dict] = {}
+
+def _job_gc() -> None:
+    now = time.time()
+    with _jobs_lock:
+        for jid in list(_jobs):
+            fin = _jobs[jid].get("finished_at")
+            if fin and now - fin > _JOB_KEEP_S:
+                _jobs.pop(jid, None)
+        if len(_jobs) > _JOB_MAX:
+            old = sorted(_jobs, key=lambda k: _jobs[k]["created_at"])
+            for jid in old[: len(_jobs) - _JOB_MAX]:
+                _jobs.pop(jid, None)
+
+def _job_add(job_id: str, *, copied: int = 0, current: str | None = None) -> None:
+    with _jobs_lock:
+        j = _jobs.get(job_id)
+        if not j:
+            return
+        j["done_bytes"] += copied
+        j["done_weight"] += copied
+        if current is not None:
+            j["current"] = current
+
+def _job_mark(job_id: str) -> tuple[int, int]:
+    with _jobs_lock:
+        j = _jobs.get(job_id)
+        return (j["done_weight"], j["done_bytes"]) if j else (0, 0)
+
+def _job_topup(job_id: str, weight: int, w0: int, b0: int) -> None:
+    """Make the finished item count for its full weight, even when no bytes
+    were copied (empty files, instant rename) or the helper copied it."""
+    with _jobs_lock:
+        j = _jobs.get(job_id)
+        if not j:
+            return
+        gap = max(0, weight - (j["done_weight"] - w0))
+        j["done_weight"] += gap
+        if j["total_bytes"] > 0 and gap > 0:
+            j["done_bytes"] += max(0, weight - (j["done_bytes"] - b0))
+
+def _path_bytes(src: str) -> int:
+    try:
+        if os.path.islink(src):
+            return 0
+        if os.path.isfile(src):
+            return os.stat(src).st_size
+        if not os.path.isdir(src):
+            return 0
+    except OSError:
+        return 0
+    total = 0
+    for cur, dirs, files in os.walk(src, followlinks=False):
+        dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(cur, d))]
+        for name in files:
+            try:
+                st = os.lstat(os.path.join(cur, name))
+            except OSError:
+                continue
+            if statmod.S_ISREG(st.st_mode):
+                total += st.st_size
+    return total
+
+def _copy_file_progress(src: str, dst: str, job_id: str) -> None:
+    with open(src, "rb") as fin, open(dst, "wb") as fout:
+        while True:
+            buf = fin.read(_JOB_CHUNK)
+            if not buf:
+                break
+            fout.write(buf)
+            _job_add(job_id, copied=len(buf))
+    try:
+        shutil.copystat(src, dst)
+    except OSError:
+        pass
+
+def _copy_path_progress(src: str, dst: str, job_id: str) -> None:
+    """Copy one file, symlink or directory tree, reporting bytes copied."""
+    if os.path.islink(src):
+        os.symlink(os.readlink(src), dst)
+        return
+    if os.path.isdir(src):
+        os.makedirs(dst, exist_ok=False)
+        with os.scandir(src) as it:
+            entries = list(it)
+        for e in entries:
+            target = os.path.join(dst, e.name)
+            if e.is_symlink():
+                os.symlink(os.readlink(e.path), target)
+            elif e.is_dir(follow_symlinks=False):
+                _copy_path_progress(e.path, target, job_id)
+            elif e.is_file(follow_symlinks=False):
+                _copy_file_progress(e.path, target, job_id)
+            # sockets/fifos/devices are skipped, like copytree's default
+        try:
+            shutil.copystat(src, dst)
+        except OSError:
+            pass
+        return
+    _copy_file_progress(src, dst, job_id)
+
+def _move_path_progress(src: str, target: str, job_id: str) -> None:
+    """Cross-device move with byte progress: copy to a hidden temp next to the
+    target, rename into place, then remove the source. Roll back on failure."""
+    parent = os.path.dirname(target.rstrip("/")) or "/"
+    tmp = os.path.join(parent, f".nexus-move-{uuid.uuid4().hex}.tmp")
+    try:
+        _copy_path_progress(src, tmp, job_id)
+        os.rename(tmp, target)
+    except OSError:
+        _drop_path(tmp)
+        raise
+    try:
+        _remove_path(src)
+    except OSError:
+        _drop_path(target)
+        raise
+
+def _run_transfer(job_id: str, op: str, paths: list[str], dst: str, user: str) -> None:
+    ok_count = 0
+    try:
+        for p in paths:
+            w0, b0 = _job_mark(job_id)
+            weight = 1
+            result: dict = {"path": p, "ok": False}
+            target = None
+            try:
+                src = _resolve(p)
+                if not os.path.lexists(src):
+                    raise HTTPException(404, "Source does not exist")
+                if dst == src or dst.startswith(src.rstrip("/") + "/"):
+                    raise HTTPException(400, "Cannot copy a directory into itself" if op == "copy"
+                                        else "Cannot move a directory into itself")
+                _check_secret(src)
+                if op == "move" and os.path.dirname(src) == dst:
+                    result = {"path": p, "ok": True, "target": src, "unchanged": True}
+                    ok_count += 1
+                    continue
+                target = _unique_target(dst, os.path.basename(src.rstrip("/")),
+                                        "copy" if op == "copy" else None)
+                name = os.path.basename(target)
+                cross = not _same_device(src, dst)
+                if op == "copy" or cross:
+                    weight = max(1, _path_bytes(src))
+                _job_add(job_id, current=name)
+                if op == "copy":
+                    try:
+                        _copy_path_progress(src, target, job_id)
+                    except PermissionError:
+                        _drop_path(target)
+                        if not config.PRIVILEGED:
+                            raise
+                        r = helper.files_copy(src, target)
+                        if r.rc != 0:
+                            raise HTTPException(400, f"copy failed: {r.err.strip()[:200]}")
+                    except OSError:
+                        _drop_path(target)
+                        raise
+                else:
+                    if cross:
+                        try:
+                            _move_path_progress(src, target, job_id)
+                        except PermissionError:
+                            _drop_path(target)
+                            if not config.PRIVILEGED:
+                                raise
+                            r = helper.files_move(src, target)
+                            if r.rc != 0:
+                                raise HTTPException(400, f"move failed: {r.err.strip()[:200]}")
+                    else:
+                        try:
+                            os.rename(src, target)
+                        except PermissionError:
+                            if not config.PRIVILEGED:
+                                raise
+                            r = helper.files_move(src, target)
+                            if r.rc != 0:
+                                raise HTTPException(400, f"move failed: {r.err.strip()[:200]}")
+                result = {"path": p, "ok": True, "target": target}
+                ok_count += 1
+            except HTTPException as e:
+                result = {"path": p, "ok": False, "error": e.detail}
+            except OSError as e:
+                result = {"path": p, "ok": False, "error": f"{op} failed: {e}"}
+            except Exception as e:  # never let one item abort the batch
+                result = {"path": p, "ok": False, "error": str(e)[:200]}
+            finally:
+                _job_topup(job_id, weight, w0, b0)
+                with _jobs_lock:
+                    j = _jobs.get(job_id)
+                    if j:
+                        j["done_items"] += 1
+                        j["results"].append(result)
+    except Exception as e:  # unexpected crash — never leave the job running
+        with _jobs_lock:
+            j = _jobs.get(job_id)
+            if j:
+                j["status"] = "error"
+                j["error"] = str(e)[:300]
+                j["finished_at"] = time.time()
+        return
+    with _jobs_lock:
+        j = _jobs.get(job_id)
+        if j:
+            j["status"] = "done"
+            j["current"] = ""
+            j["finished_at"] = time.time()
+    try:
+        from ..audit import audit
+        audit(f"files.{op}", user=user, target=dst[:256], detail=f"{ok_count}/{len(paths)} ok")
+    except Exception:
+        pass
+
+def _job_view(j: dict) -> dict:
+    status = j["status"]
+    if status == "done":
+        pct = 100
+    elif j["total_weight"] <= 0:
+        pct = 0
+    else:
+        pct = max(0, min(99, int(j["done_weight"] * 100 / j["total_weight"])))
+    done_bytes = j["done_bytes"]
+    if j["total_bytes"] > 0:
+        done_bytes = min(done_bytes, j["total_bytes"])
+    return {
+        "id": j["id"], "op": j["op"], "status": status, "pct": pct,
+        "done_bytes": done_bytes, "total_bytes": j["total_bytes"],
+        "done_items": j["done_items"], "total_items": j["total_items"],
+        "current": j["current"], "dest": j["dest"],
+        "results": list(j["results"]), "error": j["error"],
+    }
+
+def start_transfer(op: str, paths: list, dest_dir: str, user: str = "") -> dict:
+    """Start a background copy/move job. Returns the job status (already with
+    a job id) so the UI can poll it."""
+    if op not in ("copy", "move"):
+        raise HTTPException(400, "op must be copy or move")
+    if not paths:
+        raise HTTPException(400, "No paths given")
+    dst = _resolve(dest_dir)
+    if not os.path.isdir(dst):
+        raise HTTPException(404, "Destination is not a directory")
+    items = list(paths[:100])
+    total_bytes = 0
+    total_weight = 0
+    for p in items:
+        try:
+            src = _resolve(p)
+            if (not os.path.lexists(src) or os.path.dirname(src) == dst
+                    or dst == src or dst.startswith(src.rstrip("/") + "/")):
+                total_weight += 1
+                continue
+            if op == "copy" or not _same_device(src, dst):
+                size = _path_bytes(src)
+                total_bytes += size
+                total_weight += max(1, size)
+            else:
+                total_weight += 1
+        except HTTPException:
+            total_weight += 1
+    _job_gc()
+    job_id = uuid.uuid4().hex[:16]
+    with _jobs_lock:
+        _jobs[job_id] = {
+            "id": job_id, "op": op, "status": "running",
+            "total_bytes": total_bytes, "done_bytes": 0,
+            "total_weight": max(1, total_weight), "done_weight": 0,
+            "total_items": len(items), "done_items": 0,
+            "current": "", "results": [], "dest": dst,
+            "created_at": time.time(), "finished_at": None, "error": None,
+        }
+    threading.Thread(target=_run_transfer, args=(job_id, op, items, dst, user),
+                     daemon=True).start()
+    return get_transfer_job(job_id)
+
+def get_transfer_job(job_id: str) -> dict:
+    with _jobs_lock:
+        j = _jobs.get(job_id)
+        if not j:
+            raise HTTPException(404, "Transfer job not found")
+        return _job_view(j)
 
 def download_bytes(rp: str) -> tuple[bytes, str]:
     """Privileged fallback for downloads — capped at 1 MiB by the helper."""
@@ -832,6 +1155,8 @@ def trash_list() -> dict:
     except OSError:
         entries = []
     for e in entries:
+        if e.name.startswith(".nexus-"):
+            continue  # in-flight temp file, never a trash item
         try:
             st = e.stat(follow_symlinks=False)
         except OSError:
@@ -877,7 +1202,7 @@ def trash_restore(name: str, dest_dir: str) -> dict:
         raise HTTPException(404, "Trash item no longer exists")
     target = _unique_target(dd, name, None)
     try:
-        shutil.move(rp, target)
+        _safe_move(rp, target)
     except OSError as e:
         raise HTTPException(400, f"restore failed: {e}") from e
     return {"ok": True, "path": target}

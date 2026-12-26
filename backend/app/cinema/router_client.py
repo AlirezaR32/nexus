@@ -565,6 +565,32 @@ def home_feed(auth: CinemaAuth = Depends(current_cinema)):
         return feed
 
 
+@router.get("/series")
+def list_series(q: str = Query("", max_length=200),
+                genre: str = Query("", max_length=64),
+                year: int | None = Query(None, ge=1900, le=2100),
+                sort: str = Query("title", max_length=24),
+                limit: int = Query(60, ge=1, le=500),
+                offset: int = Query(0, ge=0),
+                auth: CinemaAuth = Depends(current_cinema)):
+    """Episodes grouped into one card per series.
+
+    Each card carries the resume/first episode as its id, so opening a series
+    opens the detail page (seasons + episodes) of the right episode.
+    """
+    with SessionLocal() as db:
+        cards, total = library_ext.series_cards(
+            db, q=q, genre=genre, year=year, sort=sort, limit=limit,
+            offset=offset, user_id=auth.user.id)
+        library_ext.attach_extras(db, cards, user_id=auth.user.id)
+        return {
+            "items": cards,
+            "total": total, "limit": limit, "offset": offset,
+            "facets": library.facets(db, include_hidden=False),
+            "scan": library.scan_status(),
+        }
+
+
 @router.get("/collections")
 def collections(auth: CinemaAuth = Depends(current_cinema)):
     with SessionLocal() as db:
@@ -711,6 +737,42 @@ def select_subtitle(media_id: int, body: SubtitleSelectIn,
                                  body.url, body.language, body.release)
         fresh = library.get_media(db, media_id)
         return library_ext.media_payload(db, fresh, user_id=auth.user.id)
+
+
+@router.post("/media/{media_id}/subtitles/upload")
+async def upload_subtitle(media_id: int, request: Request,
+                          auth: CinemaAuth = Depends(current_cinema)):
+    """Attach a subtitle file picked on this device (phone / web).
+
+    Accepts a raw body with `?filename=` (simple for the Android file picker)
+    or a multipart form field `file`. The track becomes selectable on every
+    device, including the TV after a transfer.
+    """
+    filename = urllib.parse.unquote(
+        request.query_params.get("filename") or "subtitle.srt")
+    language = request.query_params.get("language", "")
+    label = request.query_params.get("label", "")
+    data: bytes | None = None
+    content_type = request.headers.get("content-type", "")
+    if content_type.startswith("multipart/form-data"):
+        form = await request.form()
+        upload = form.get("file")
+        if upload is None or isinstance(upload, str):
+            raise HTTPException(422, "Send the subtitle file in the `file` field")
+        filename = (getattr(upload, "filename", None) or filename)
+        data = await upload.read()
+    else:
+        data = await request.body()
+    if not data:
+        raise HTTPException(422, "The subtitle file is empty")
+    with SessionLocal() as db:
+        row = library.get_media(db, media_id)
+        stored = subtitles.store_uploaded(db, row, filename, data,
+                                          language=language, label=label)
+        fresh = library.get_media(db, media_id)
+        item = library_ext.media_payload(db, fresh, user_id=auth.user.id)
+        item["uploaded_subtitle"] = stored
+        return item
 
 
 # --------------------------------------------------------------------------

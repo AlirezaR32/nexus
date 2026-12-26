@@ -1,5 +1,10 @@
 package io.nexus.cinema.mobile.ui
 
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -38,6 +43,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -85,7 +91,34 @@ fun DetailScreen(
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
+    var uploadingSubtitle by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+
+    // Import a subtitle file from this phone (e.g. downloaded .srt): the file
+    // is stored on the server and becomes selectable on every device,
+    // including the TV after a transfer.
+    val subtitlePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            uploadingSubtitle = true
+            error = null
+            notice = null
+            try {
+                val name = queryDisplayName(context, uri) ?: "subtitle.srt"
+                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: throw IllegalStateException("Could not read the selected file")
+                detail = runtime.api.uploadSubtitle(detail.id, name, bytes)
+                notice = "Subtitle attached: $name. It is now selectable on the TV too."
+            } catch (e: Exception) {
+                error = e.message ?: "Subtitle import failed"
+            } finally {
+                uploadingSubtitle = false
+            }
+        }
+    }
 
     LaunchedEffect(item.id) {
         runCatching { runtime.api.media(item.id) }.onSuccess { detail = it }
@@ -383,13 +416,22 @@ fun DetailScreen(
                     fontSize = 11.sp,
                 )
             }
+            NexusButton(text = "Import file",
+                        primary = false,
+                        enabled = !uploadingSubtitle,
+                        onClick = {
+                            subtitlePicker.launch(arrayOf(
+                                "text/*", "application/x-subrip",
+                                "application/octet-stream", "*/*"))
+                        })
+            Spacer(Modifier.width(8.dp))
             NexusButton(text = "Find online", primary = false, onClick = { showSubtitles = true })
         }
         detail.subtitles.take(6).forEach { track ->
             Text(
                 "• ${track.language ?: "und"} · ${track.codec ?: "sub"}" +
                     (track.title?.let { " · $it" } ?: "") +
-                    if (track.external) "  (online)" else if (track.embedded) "  (embedded)" else "",
+                    if (track.external) "  (imported)" else if (track.embedded) "  (embedded)" else "",
                 color = NexusMuted,
                 fontSize = 11.sp,
                 maxLines = 1,
@@ -698,3 +740,12 @@ private fun SubtitleDialog(
         },
     )
 }
+
+/** Resolve the human file name of a document-picker uri (best effort). */
+private fun queryDisplayName(context: Context, uri: Uri): String? = runCatching {
+    context.contentResolver.query(
+        uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null,
+    )?.use { cursor ->
+        if (cursor.moveToFirst()) cursor.getString(0) else null
+    }
+}.getOrNull()

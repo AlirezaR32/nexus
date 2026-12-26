@@ -98,19 +98,36 @@ fun LibraryScreen(
         error = null
         if (query.isNotBlank()) delay(300)
         try {
-            val response = runtime.api.library(
-                query = query,
-                genre = genre,
-                kind = kind,
-                year = year.toIntOrNull(),
-                country = country,
-                director = director,
-                actor = actor,
-                favorite = favoritesOnly,
-                sort = sort,
-                limit = limit,
-                offset = 0,
-            )
+            // TV Shows mode: episodes grouped into one card per series so the
+            // library shows shows, not hundreds of loose episodes. The server
+            // /series endpoint has no people/country filters, so those fall
+            // back to the flat episode list.
+            val useSeries = kind == "episode" && country.isBlank() &&
+                director.isBlank() && actor.isBlank() && !favoritesOnly
+            val response = if (useSeries) {
+                runtime.api.series(
+                    query = query,
+                    genre = genre,
+                    year = year.toIntOrNull(),
+                    sort = sort.takeIf { it != "watched" } ?: "title",
+                    limit = limit,
+                    offset = 0,
+                )
+            } else {
+                runtime.api.library(
+                    query = query,
+                    genre = genre,
+                    kind = kind,
+                    year = year.toIntOrNull(),
+                    country = country,
+                    director = director,
+                    actor = actor,
+                    favorite = favoritesOnly,
+                    sort = sort,
+                    limit = limit,
+                    offset = 0,
+                )
+            }
             items = response.items
             total = response.total
             facets = response.facets
@@ -184,7 +201,7 @@ fun LibraryScreen(
                 kind = "movie"; favoritesOnly = false; limit = PAGE
             }
             NexusPill("TV Shows", kind == "episode" && !favoritesOnly) {
-                kind = "episode"; favoritesOnly = false; limit = PAGE
+                kind = "episode"; favoritesOnly = false; country = ""; director = ""; actor = ""; limit = PAGE
             }
             NexusPill("♥ Favorites", favoritesOnly) {
                 favoritesOnly = !favoritesOnly; limit = PAGE

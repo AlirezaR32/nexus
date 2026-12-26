@@ -447,7 +447,7 @@ private fun MusicPane(runtime: CinemaRuntime, onPlayHere: (String, String, Strin
     Column(modifier = Modifier.fillMaxSize()) {
         Column(modifier = Modifier.padding(horizontal = 16.dp)) {
             Text("Persian Music", color = NexusText, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-            Text("Streamed from Radio Javan via HLS.", color = NexusMuted, fontSize = 11.sp)
+            Text("Streamed from Radio Javan through your NEXUS server.", color = NexusMuted, fontSize = 11.sp)
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 NexusField(query, { query = it }, "Song or artist",
@@ -495,7 +495,7 @@ private fun MusicPane(runtime: CinemaRuntime, onPlayHere: (String, String, Strin
                                     runCatching { runtime.api.musicSongHls(track.id) }
                                         .onSuccess { hls ->
                                             notice = null
-                                            onPlayHere(hls.url, "hls",
+                                            onPlayHere(hls.url, hls.kind.ifBlank { "direct" },
                                                        "${track.artist} - ${track.song}")
                                         }
                                         .onFailure { notice = it.message ?: "Could not play" }

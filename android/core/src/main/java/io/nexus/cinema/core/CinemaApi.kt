@@ -109,6 +109,25 @@ class CinemaApi(
     suspend fun home(): HomeResponse =
         get("${config.httpBase}/api/cinema/v1/home")
 
+    /** Episodes grouped into one card per series (Jellyfin-style library). */
+    suspend fun series(
+        query: String = "",
+        genre: String = "",
+        year: Int? = null,
+        sort: String = "title",
+        limit: Int = 200,
+        offset: Int = 0,
+    ): LibraryResponse = get(
+        config.seriesUrl + buildQuery(
+            "q" to query.takeIf { it.isNotBlank() },
+            "genre" to genre.takeIf { it.isNotBlank() },
+            "year" to year?.toString(),
+            "sort" to sort,
+            "limit" to limit.toString(),
+            "offset" to offset.toString(),
+        )
+    )
+
     suspend fun media(mediaId: Int): MediaItem =
         get("${config.httpBase}/api/cinema/v1/media/$mediaId")
 
@@ -137,6 +156,26 @@ class CinemaApi(
 
     suspend fun selectSubtitle(mediaId: Int, request: SubtitleSelectRequest): MediaItem =
         post("${config.httpBase}/api/cinema/v1/media/$mediaId/subtitles/select", request)
+
+    /**
+     * Attach a subtitle file picked on this device (.srt/.vtt/.ass). The raw
+     * body keeps the Android document picker integration simple; the file
+     * name rides in the `filename` query parameter.
+     */
+    suspend fun uploadSubtitle(
+        mediaId: Int,
+        fileName: String,
+        content: ByteArray,
+    ): MediaItem {
+        val url = config.subtitleUploadUrl(mediaId) +
+            "?filename=" + java.net.URLEncoder.encode(fileName, "UTF-8")
+        val request = Request.Builder()
+            .url(url)
+            .post(content.toRequestBody("application/octet-stream".toMediaType()))
+            .apply { authHeaders.forEach { (k, v) -> header(k, v) } }
+            .build()
+        return execute(request, true)
+    }
 
     suspend fun explorerCheck(url: String, title: String = ""): ExplorerInfo =
         post("${config.httpBase}/api/cinema/v1/explorer/check", LinkRequest(url.trim(), title))

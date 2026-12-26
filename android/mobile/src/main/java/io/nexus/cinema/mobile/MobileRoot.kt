@@ -13,6 +13,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -25,6 +27,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -35,6 +38,7 @@ import io.nexus.cinema.core.NexusDim
 import io.nexus.cinema.core.NexusSurface
 import io.nexus.cinema.core.NexusText
 import io.nexus.cinema.core.PrefsTokenStore
+import io.nexus.cinema.core.R
 import io.nexus.cinema.mobile.ui.AuthScreen
 import io.nexus.cinema.mobile.ui.DetailScreen
 import io.nexus.cinema.mobile.ui.DevicesScreen
@@ -52,15 +56,19 @@ sealed class MobileScreen {
     data class Home(val tick: Int = 0) : MobileScreen()
     data class Library(val genre: String? = null, val targetDeviceId: String? = null) : MobileScreen()
     data class Detail(val item: MediaItem, val targetDeviceId: String? = null) : MobileScreen()
-    data class Player(val item: MediaItem) : MobileScreen()
-    data class OnlinePlayer(val url: String, val kind: String, val title: String) : MobileScreen()
+    data class Player(val item: MediaItem, val seq: Int = 0) : MobileScreen()
+    data class OnlinePlayer(val url: String, val kind: String, val title: String,
+                            val seq: Int = 0) : MobileScreen()
     data class Tv(val tick: Int = 0) : MobileScreen()
     data class Online(val tick: Int = 0) : MobileScreen()
     data class TvRemote(val deviceId: String, val fromPlayer: Boolean = false) : MobileScreen()
 }
 
-private enum class Tab(val label: String, val glyph: String) {
-    Home("Home", "⌂"), Library("Library", "▦"), Tv("TV", "▣"), Online("Online", "⊕")
+private enum class Tab(val label: String, val icon: Int) {
+    Home("Home", R.drawable.ic_nexus_castle),
+    Library("Library", R.drawable.ic_nexus_tome),
+    Tv("TV", R.drawable.ic_nexus_orb),
+    Online("Online", R.drawable.ic_nexus_portal),
 }
 
 @Composable
@@ -74,8 +82,21 @@ fun MobileRoot(store: PrefsTokenStore, onChange: () -> Unit) {
     }
     var screen by remember(baseUrl, token) { mutableStateOf<MobileScreen>(initial) }
     var homeTick by remember { mutableIntStateOf(0) }
+    // Every playback gets a unique key: ViewModels live in the activity store,
+    // so re-playing the same title must never resurrect a stopped instance.
+    var playSeq by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
     val runtime = remember(baseUrl) { CinemaRuntime(store, scope) }
+
+    fun openPlayer(item: MediaItem) {
+        playSeq += 1
+        screen = MobileScreen.Player(item, playSeq)
+    }
+
+    fun openOnlinePlayer(url: String, kind: String, title: String) {
+        playSeq += 1
+        screen = MobileScreen.OnlinePlayer(url, kind, title, playSeq)
+    }
 
     LaunchedEffect(token) {
         if (token.isNotBlank()) runtime.startRealtime()
@@ -139,7 +160,7 @@ fun MobileRoot(store: PrefsTokenStore, onChange: () -> Unit) {
                         runtime = runtime,
                         tick = s.tick,
                         onOpen = { item -> screen = MobileScreen.Detail(item) },
-                        onPlay = { item -> screen = MobileScreen.Player(item) },
+                        onPlay = ::openPlayer,
                         onGenre = { genre -> screen = MobileScreen.Library(genre = genre) },
                         onSearch = { screen = MobileScreen.Library() },
                         onOnline = { screen = MobileScreen.Online() },
@@ -157,7 +178,7 @@ fun MobileRoot(store: PrefsTokenStore, onChange: () -> Unit) {
                         item = s.item,
                         targetDeviceId = s.targetDeviceId,
                         onBack = { screen = MobileScreen.Library(targetDeviceId = s.targetDeviceId) },
-                        onPlay = { item -> screen = MobileScreen.Player(item) },
+                        onPlay = ::openPlayer,
                         onPlayOnTv = { deviceId -> screen = MobileScreen.TvRemote(deviceId) },
                         onChooseTv = { screen = MobileScreen.Tv() },
                         onOpenItem = { item -> screen = MobileScreen.Detail(item, s.targetDeviceId) },
@@ -165,14 +186,16 @@ fun MobileRoot(store: PrefsTokenStore, onChange: () -> Unit) {
                     is MobileScreen.Player -> PlayerScreen(
                         runtime = runtime,
                         item = s.item,
+                        vmKey = "player-${s.seq}",
                         onExit = { screen = MobileScreen.Detail(s.item) },
-                        onNext = { next -> screen = MobileScreen.Player(next) },
+                        onNext = ::openPlayer,
                         onSentToTv = { deviceId -> screen = MobileScreen.TvRemote(deviceId, fromPlayer = true) },
                     )
                     is MobileScreen.OnlinePlayer -> PlayerScreen(
                         runtime = runtime,
                         item = null,
                         online = io.nexus.cinema.mobile.ui.OnlinePlay(s.url, s.kind, s.title),
+                        vmKey = "online-player-${s.seq}",
                         onExit = { screen = MobileScreen.Online() },
                         onNext = { },
                         onSentToTv = { deviceId -> screen = MobileScreen.TvRemote(deviceId, fromPlayer = true) },
@@ -185,9 +208,7 @@ fun MobileRoot(store: PrefsTokenStore, onChange: () -> Unit) {
                     )
                     is MobileScreen.Online -> OnlineScreen(
                         runtime = runtime,
-                        onPlayHere = { url, kind, title ->
-                            screen = MobileScreen.OnlinePlayer(url, kind, title)
-                        },
+                        onPlayHere = { url, kind, title -> openOnlinePlayer(url, kind, title) },
                         onSentToTv = { deviceId -> screen = MobileScreen.TvRemote(deviceId) },
                     )
                     is MobileScreen.TvRemote -> TvRemoteScreen(
@@ -237,11 +258,11 @@ private fun BottomBar(current: Tab, onSelect: (Tab) -> Unit) {
                     .padding(vertical = 6.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Text(
-                    tab.glyph,
-                    color = if (selected) NexusAccent else NexusDim,
-                    fontSize = 19.sp,
-                    fontWeight = FontWeight.Bold,
+                Icon(
+                    painter = painterResource(tab.icon),
+                    contentDescription = tab.label,
+                    tint = if (selected) NexusAccent else NexusDim,
+                    modifier = Modifier.size(24.dp),
                 )
                 Spacer(Modifier.height(2.dp))
                 Text(

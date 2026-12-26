@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -93,6 +94,7 @@ class TvPlayerViewModel(
     val stopped = MutableStateFlow(false)
     val state = MutableStateFlow<PlayerState?>(null)
     val preparing = MutableStateFlow(false)
+    private var released = false
 
     private var sessionId: String? = null
     private var lastRevision = -1L
@@ -365,12 +367,28 @@ class TvPlayerViewModel(
     }
 
     override fun onCleared() {
-        sessionId?.let { id ->
+        shutdown()
+    }
+
+    /**
+     * Deterministic teardown. This ViewModel is activity-scoped, so without an
+     * explicit release a stopped player instance used to survive in the
+     * ViewModelStore: re-opening the same title returned the dead instance and
+     * every button press replayed the old frozen state. `shutdown()` is now
+     * also called from the composable's `onDispose`, so a fresh ViewModel (and
+     * a fresh ExoPlayer) is created for every playback.
+     */
+    fun shutdown() {
+        if (released) return
+        released = true
+        val id = sessionId
+        if (id != null && stopped.value != true) {
             CoroutineScope(Dispatchers.IO).launch {
                 runCatching { runtime.api.stopSession(id) }
             }
         }
-        player.release()
+        runCatching { player.stop() }
+        runCatching { player.release() }
         scope.cancel()
     }
 }
@@ -381,30 +399,44 @@ fun TvPlayerScreen(
     item: MediaItem?,
     online: TvOnlinePlay?,
     hint: SessionState?,
-    key: String,
+    vmKey: String,
     onExit: () -> Unit,
     onNext: (MediaItem) -> Unit,
+    onSessionAttached: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
     val viewModel: TvPlayerViewModel = viewModel(
-        key = key,
+        key = vmKey,
         factory = object : androidx.lifecycle.ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T =
                 TvPlayerViewModel(runtime, item, online, hint, context.applicationContext) as T
         },
     )
+    // Release the decoder the moment the screen leaves composition (Stop,
+    // Back, a new transfer or the next episode). Without this the old player
+    // instance kept running in the activity-scoped ViewModelStore.
+    DisposableEffect(viewModel) {
+        onDispose { viewModel.shutdown() }
+    }
+    val playerState by viewModel.state.collectAsState()
+    val stopped by viewModel.stopped.collectAsState()
+    val apiError by viewModel.error.collectAsState()
     var controlsVisible by remember { mutableStateOf(true) }
     var showSubtitles by remember { mutableStateOf(false) }
     var showAudio by remember { mutableStateOf(false) }
     var errorText by remember { mutableStateOf<String?>(null) }
-    val playerState by viewModel.state.collectAsState()
-    val stopped by viewModel.stopped.collectAsState()
-    val apiError by viewModel.error.collectAsState()
     val rootFocus = remember { FocusRequester() }
     val controlsFocus = remember { FocusRequester() }
+    // Tell the root which session this screen is attached to, so incoming
+    // frames for the SAME session (e.g. a remote-control seek from the phone)
+    // do not rebuild the player screen from scratch.
+    LaunchedEffect(playerState?.sessionId) {
+        val id = playerState?.sessionId
+        if (!id.isNullOrBlank()) onSessionAttached(id)
+    }
 
-    LaunchedEffect(key) {
+    LaunchedEffect(vmKey) {
         runtime.startRealtime()
         runtime.ws.events.collect { event ->
             when (event) {

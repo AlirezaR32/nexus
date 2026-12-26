@@ -62,6 +62,12 @@ def _short_track(item: dict) -> dict | None:
 
 
 def _song_dict(data: dict) -> dict:
+    """Normalize one track. Radio Javan serves a direct MP3 in `link`; older
+    responses (and some podcasts) expose an HLS playlist in `hls_link`.
+    Either is playable through the server relay, so accept both."""
+    hls = (data.get("hls_link") or "").strip()
+    direct = (data.get("link") or "").strip()
+    stream_url = hls or direct
     track = {
         "id": str(data.get("id") or data.get("item") or ""),
         "artist": (data.get("artist") or "").strip(),
@@ -70,7 +76,8 @@ def _song_dict(data: dict) -> dict:
         "date": data.get("date") or "",
         "duration_s": float(data.get("duration") or 0) or None,
         "thumbnail": data.get("thumbnail") or "",
-        "hls_url": data.get("hls_link") or "",
+        "hls_url": stream_url,
+        "audio_kind": "hls" if stream_url.lower().endswith((".m3u8", ".mpd")) or "m3u8" in stream_url.lower() else "direct",
         "plays": int(data.get("plays") or 0),
         "lyric": (data.get("lyric") or "").strip(),
     }

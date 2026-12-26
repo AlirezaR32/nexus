@@ -1,0 +1,62 @@
+{
+  "castle": {
+    "author": "lorc",
+    "source": "https://game-icons.net/1x1/lorc/castle.svg",
+    "license": "CC BY 3.0 (https://creativecommons.org/licenses/by/3.0/)"
+  },
+  "tome": {
+    "author": "lorc",
+    "source": "https://game-icons.net/1x1/lorc/book-cover.svg",
+    "license": "CC BY 3.0 (https://creativecommons.org/licenses/by/3.0/)"
+  },
+  "orb": {
+    "author": "lorc",
+    "source": "https://game-icons.net/1x1/lorc/crystal-ball.svg",
+    "license": "CC BY 3.0 (https://creativecommons.org/licenses/by/3.0/)"
+  },
+  "portal": {
+    "author": "lorc",
+    "source": "https://game-icons.net/1x1/lorc/portal.svg",
+    "license": "CC BY 3.0 (https://creativecommons.org/licenses/by/3.0/)"
+  },
+  "reel": {
+    "author": "delapouite",
+    "source": "https://game-icons.net/1x1/delapouite/clapperboard.svg",
+    "license": "CC BY 3.0 (https://creativecommons.org/licenses/by/3.0/)"
+  },
+  "scroll": {
+    "author": "lorc",
+    "source": "https://game-icons.net/1x1/lorc/scroll-unfurled.svg",
+    "license": "CC BY 3.0 (https://creativecommons.org/licenses/by/3.0/)"
+  },
+  "harp": {
+    "author": "lorc",
+    "source": "https://game-icons.net/1x1/lorc/lyre.svg",
+    "license": "CC BY 3.0 (https://creativecommons.org/licenses/by/3.0/)"
+  },
+  "lens": {
+    "author": "lorc",
+    "source": "https://game-icons.net/1x1/lorc/magnifying-glass.svg",
+    "license": "CC BY 3.0 (https://creativecommons.org/licenses/by/3.0/)"
+  },
+  "remote": {
+    "author": "delapouite",
+    "source": "https://game-icons.net/1x1/delapouite/gamepad.svg",
+    "license": "CC BY 3.0 (https://creativecommons.org/licenses/by/3.0/)"
+  },
+  "gears": {
+    "author": "lorc",
+    "source": "https://game-icons.net/1x1/lorc/gears.svg",
+    "license": "CC BY 3.0 (https://creativecommons.org/licenses/by/3.0/)"
+  },
+  "crown": {
+    "author": "lorc",
+    "source": "https://game-icons.net/1x1/lorc/crowned-skull.svg",
+    "license": "CC BY 3.0 (https://creativecommons.org/licenses/by/3.0/)"
+  },
+  "quill": {
+    "author": "lorc",
+    "source": "https://game-icons.net/1x1/lorc/quill-ink.svg",
+    "license": "CC BY 3.0 (https://creativecommons.org/licenses/by/3.0/)"
+  }
+}

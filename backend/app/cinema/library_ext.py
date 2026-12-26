@@ -1,4 +1,5 @@
-"""Library v1.2 extras: favorites, external subtitles, home feed, artwork.
+"""Library v1.2 extras: favorites, external subtitles, home feed, artwork,
+series grouping.
 
 Kept separate from `library.py` so the scan/query core stays small. Nothing
 here scans the disk or accepts a path from a client.
@@ -11,7 +12,7 @@ import time
 from pathlib import Path
 
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 
 from .. import config
 from ..db import now
@@ -98,6 +99,92 @@ def _episode_key(row: CinemaMedia) -> tuple[int, int, int]:
             row.episode if row.episode is not None else 0, row.id)
 
 
+def _series_card(db, rows: list[CinemaMedia], user_id: int | None = None) -> dict:
+    """One card per series built from its episode rows.
+
+    The card is MediaItem-shaped (the id is the episode the client should
+    open: the resume point when one exists, otherwise the first episode), so
+    existing detail screens and posters keep working unchanged.
+    """
+    rows = sorted(rows, key=_episode_key)
+    name = rows[0].series_name or rows[0].title
+    open_ep = rows[0]
+    if user_id is not None:
+        ids = [r.id for r in rows]
+        hist = db.scalars(select(CinemaHistory).where(
+            CinemaHistory.user_id == user_id,
+            CinemaHistory.media_id.in_(ids),
+            CinemaHistory.completed.is_(False))).all()
+        if hist:
+            open_ep = next(r for r in rows if r.id == max(
+                hist, key=lambda h: h.updated_at or now()).media_id)
+    card = base.media_dict(open_ep)
+    years = [r.year for r in rows if r.year]
+    ratings = [r.rating for r in rows if r.rating is not None]
+    genres: list[str] = []
+    for r in rows:
+        for g in base._pipe_values(r.genres):
+            if g.lower() not in genres:
+                genres.append(g.lower())
+    seasons = {r.season for r in rows if r.season is not None}
+    card.update({
+        "title": name,
+        "kind": "series",
+        "series_name": name,
+        "episode_count": len(rows),
+        "season_count": len(seasons) or 1,
+        "year": years[0] if years else None,
+        "overview": next((r.overview for r in rows if r.overview), ""),
+        "genres": genres,
+        "rating": max(ratings) if ratings else None,
+        "duration_s": None,
+        "continue_episode": base.media_dict(open_ep) if open_ep.id != rows[0].id else None,
+    })
+    return card
+
+
+def _episode_filters(stmt, q: str, genre: str, year: int | None):
+    if q:
+        needle = f"%{q.strip().lower()}%"
+        stmt = stmt.where(or_(
+            func.lower(CinemaMedia.title).like(needle),
+            func.lower(CinemaMedia.series_name).like(needle),
+            func.lower(CinemaMedia.overview).like(needle)))
+    if genre:
+        stmt = stmt.where(base._pipe_match(CinemaMedia.genres, genre))
+    if year:
+        stmt = stmt.where(CinemaMedia.year == int(year))
+    return stmt
+
+
+def series_cards(db, q: str = "", genre: str = "", year: int | None = None,
+                 sort: str = "title", limit: int = 60, offset: int = 0,
+                 user_id: int | None = None) -> tuple[list[dict], int]:
+    """Episodes grouped into one card per series (folder/library view)."""
+    stmt = _episode_filters(
+        select(CinemaMedia).where(
+            CinemaMedia.kind == "episode", CinemaMedia.hidden.is_(False),
+            CinemaMedia.missing.is_(False), CinemaMedia.series_name != ""),
+        q, genre, year)
+    episodes = db.scalars(stmt).all()
+    groups: dict[str, list[CinemaMedia]] = {}
+    for ep in episodes:
+        key = ep.series_name.strip().lower()
+        if key:
+            groups.setdefault(key, []).append(ep)
+    cards = [_series_card(db, rows, user_id) for rows in groups.values()]
+    if sort == "added":
+        cards.sort(key=lambda c: (c.get("created_at") or ""), reverse=True)
+    elif sort == "year":
+        cards.sort(key=lambda c: (c.get("year") or 0), reverse=True)
+    elif sort == "rating":
+        cards.sort(key=lambda c: (c.get("rating") or 0), reverse=True)
+    else:
+        cards.sort(key=lambda c: (c.get("sort_title") or "").lower())
+    total = len(cards)
+    return cards[max(0, offset): max(0, offset) + max(1, limit)], total
+
+
 def next_episode(db, row: CinemaMedia) -> CinemaMedia | None:
     if row.kind != "episode" or not row.series_name:
         return None
@@ -161,8 +248,26 @@ def _top_genres_for_user(db, user_id: int) -> list[str]:
     return [g for g, _ in sorted(counts.items(), key=lambda kv: -kv[1])[:3]]
 
 
+def _group_episodes(db, user_id: int | None) -> dict[str, list[CinemaMedia]]:
+    """All visible episodes grouped by series (lower-cased name)."""
+    eps = db.scalars(select(CinemaMedia).where(
+        CinemaMedia.kind == "episode", CinemaMedia.hidden.is_(False),
+        CinemaMedia.missing.is_(False), CinemaMedia.series_name != "")).all()
+    groups: dict[str, list[CinemaMedia]] = {}
+    for ep in eps:
+        key = ep.series_name.strip().lower()
+        if key:
+            groups.setdefault(key, []).append(ep)
+    return groups
+
+
 def home_feed(db, user_id: int) -> dict:
-    """Home rows built only from real library data; empty rows are omitted."""
+    """Home rows built only from real library data; empty rows are omitted.
+
+    Episodes never appear as loose cards: every series is collapsed into one
+    card (its continue/first episode), so home stays a library of series and
+    movies instead of hundreds of episodes.
+    """
     sections: list[dict] = []
 
     def add(sid: str, title: str, rows: list[CinemaMedia] | None = None,
@@ -175,20 +280,35 @@ def home_feed(db, user_id: int) -> dict:
     add("continue_watching", "Continue Watching",
         items=base.continue_watching(db, user_id, 20), layout="landscape")
 
-    recent, _ = base.query_library(db, sort="added", limit=20)
-    add("recently_added", "Recently Added", recent)
+    groups = _group_episodes(db, user_id)
+    series_cards = [_series_card(db, rows, user_id) for rows in groups.values()]
 
-    # Trending = most played titles across all accounts (real play counts).
+    # Recently added: movies and series interleaved by their real timestamps.
+    recent_movies = base.query_library(db, kind="movie", sort="added", limit=30)[0]
+    recent: list[tuple[str, dict]] = []
+    for r in recent_movies:
+        recent.append((r.created_at.isoformat() if r.created_at else "",
+                       media_dict(r)))
+    for key, rows in groups.items():
+        stamp = max((r.created_at.isoformat() if r.created_at else "" for r in rows),
+                    default="")
+        recent.append((stamp + "s", _series_card(db, rows, user_id)))
+    recent.sort(key=lambda pair: pair[0], reverse=True)
+    add("recently_added", "Recently Added",
+        items=[card for _, card in recent[:24]])
+
+    # Trending = most played MOVIES across all accounts (real play counts).
     plays = func.coalesce(func.sum(CinemaHistory.play_count), 0).label("plays")
     trending = db.execute(
         select(CinemaMedia).join(CinemaHistory, CinemaHistory.media_id == CinemaMedia.id)
-        .where(CinemaMedia.hidden.is_(False), CinemaMedia.missing.is_(False))
+        .where(CinemaMedia.hidden.is_(False), CinemaMedia.missing.is_(False),
+               CinemaMedia.kind == "movie")
         .group_by(CinemaMedia.id).having(plays > 0)
         .order_by(plays.desc(), CinemaMedia.rating.desc().nullslast())
         .limit(20)).scalars().all()
     add("trending", "Trending Now", trending)
 
-    # Recommended = titles from this user's most watched genres.
+    # Recommended = movies from this user's most watched genres.
     top_genres = _top_genres_for_user(db, user_id)
     recs: list[CinemaMedia] = []
     if top_genres:
@@ -196,6 +316,7 @@ def home_feed(db, user_id: int) -> dict:
         for g in top_genres:
             rows = db.scalars(select(CinemaMedia).where(
                 CinemaMedia.hidden.is_(False), CinemaMedia.missing.is_(False),
+                CinemaMedia.kind == "movie",
                 base._pipe_match(CinemaMedia.genres, g),
             ).order_by(CinemaMedia.rating.desc().nullslast(),
                        CinemaMedia.year.desc().nullslast()).limit(12)).all()
@@ -209,17 +330,9 @@ def home_feed(db, user_id: int) -> dict:
     add("movies", "Movies",
         base.query_library(db, kind="movie", sort="added", limit=20)[0])
 
-    # TV shows: one card per series (its first episode), sorted by name.
-    eps = db.scalars(select(CinemaMedia).where(
-        CinemaMedia.kind == "episode", CinemaMedia.hidden.is_(False),
-        CinemaMedia.missing.is_(False), CinemaMedia.series_name != "")).all()
-    series_first: dict[str, CinemaMedia] = {}
-    for ep in sorted(eps, key=_episode_key):
-        key = ep.series_name.lower()
-        if key and key not in series_first:
-            series_first[key] = ep
-    series_rows = sorted(series_first.values(), key=lambda r: r.series_name.lower())
-    add("tv_shows", "TV Shows", series_rows[:20])
+    # TV shows: one card per series, sorted by name.
+    series_sorted = sorted(series_cards, key=lambda c: c["title"].lower())
+    add("tv_shows", "TV Shows", items=series_sorted[:20])
 
     watched_rows = base.history_rows(db, user_id, 20)
     seen_media: set[int] = set()
@@ -240,12 +353,14 @@ def home_feed(db, user_id: int) -> dict:
         CinemaFavorite.created_at.desc()).limit(20)).all()
     add("favorites", "Favorites", fav_rows)
 
-    # Genre rows, only genres that exist in the real metadata.
+    # Genre rows, only genres that exist in the real metadata (movies only:
+    # series are already reachable through the TV Shows row and the library).
     all_genres = base.facets(db, include_hidden=False)["genres"][:14]
     genre_items = []
     for name, _count in all_genres:
         rows = db.scalars(select(CinemaMedia).where(
             CinemaMedia.hidden.is_(False), CinemaMedia.missing.is_(False),
+            CinemaMedia.kind == "movie",
             base._pipe_match(CinemaMedia.genres, name),
         ).order_by(CinemaMedia.rating.desc().nullslast()).limit(20)).all()
         if rows:

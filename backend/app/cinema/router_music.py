@@ -59,11 +59,14 @@ def music_song(track_id: str, _=Depends(_dual_auth)):
 @router.get("/songs/{track_id}/hls")
 def music_song_hls(track_id: str, request: Request,
                    _=Depends(_dual_auth)):
-    """Direct HLS URL for players that handle m3u8 natively (Media3 apps)."""
+    """Playable URL for remote players. Radio Javan currently serves direct
+    MP3 links, so the kind follows the actual URL instead of assuming HLS."""
     track = music.song(track_id)
+    url = track["hls_url"]
+    kind = track.get("audio_kind") or ("hls" if ".m3u8" in url.lower() else "direct")
     return {"id": track["id"], "title": f"{track['artist']} - {track['song']}",
             "artist": track["artist"], "song": track["song"],
-            "url": track["hls_url"], "kind": "hls",
+            "url": url, "kind": kind,
             "thumbnail": track["thumbnail"],
             "duration_s": track.get("duration_s")}
 

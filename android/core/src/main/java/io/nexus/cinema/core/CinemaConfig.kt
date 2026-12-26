@@ -43,8 +43,13 @@ data class CinemaConfig(val baseUrl: String) {
     val meUrl: String get() = "$httpBase/api/cinema/v1/auth/me"
     val devicesUrl: String get() = "$httpBase/api/cinema/v1/devices"
     val libraryUrl: String get() = "$httpBase/api/cinema/v1/media"
+    val seriesUrl: String get() = "$httpBase/api/cinema/v1/series"
     val sessionsUrl: String get() = "$httpBase/api/cinema/v1/sessions"
     val historyUrl: String get() = "$httpBase/api/cinema/v1/history"
+
+    /** Upload a subtitle file picked on this device for a library title. */
+    fun subtitleUploadUrl(mediaId: Int): String =
+        "$httpBase/api/cinema/v1/media/$mediaId/subtitles/upload"
 
     /** Server-side relay of an online session's upstream stream. */
     fun sessionOnlineStream(sessionId: String): String =

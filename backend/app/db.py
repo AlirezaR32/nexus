@@ -54,6 +54,9 @@ _ADDITIVE_COLUMNS = [
     ("cinema_sessions", "online_kind", "VARCHAR(16) DEFAULT ''"),
     ("cinema_sessions", "online_title", "VARCHAR(256) DEFAULT ''"),
     ("cinema_sessions", "transfer_from", "VARCHAR(64) DEFAULT ''"),
+    # Jellyfin .nfo sidecar metadata
+    ("cinema_media", "nfo_path", "TEXT DEFAULT ''"),
+    ("cinema_media", "nfo_mtime_ns", "INTEGER DEFAULT 0"),
 ]
 
 def _migrate(conn) -> None:

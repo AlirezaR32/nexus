@@ -15,8 +15,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -33,6 +36,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -48,6 +52,7 @@ import io.nexus.cinema.core.NexusMuted
 import io.nexus.cinema.core.NexusSurfaceHigh
 import io.nexus.cinema.core.NexusText
 import io.nexus.cinema.core.OnlineCatalogItem
+import io.nexus.cinema.core.R
 import io.nexus.cinema.core.OnlineCatalogResponse
 import io.nexus.cinema.core.OnlineDownloadItem
 import io.nexus.cinema.core.OnlineGenresResponse
@@ -57,7 +62,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
 
-private enum class OnlineKind(val label: String) { Movies("Movies"), Series("TV Series") }
+private enum class OnlineKind(val label: String, val icon: Int) {
+    Movies("Movies", R.drawable.ic_nexus_reel),
+    Series("TV Series", R.drawable.ic_nexus_scroll),
+    Music("Music", R.drawable.ic_nexus_harp),
+}
 private val SORTS = listOf("newest" to "Newest", "popular" to "Popular",
     "imdb_rate" to "Top IMDb", "release" to "Release")
 
@@ -134,19 +143,29 @@ fun TvOnlineScreen(
                 Text("Online", color = NexusText, fontSize = 25.sp, fontWeight = FontWeight.Bold)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.weight(1f)) {
-                TvTabChip(OnlineKind.Movies.label, kind == OnlineKind.Movies && !searching) {
+                TvTabChip(OnlineKind.Movies.label, kind == OnlineKind.Movies && !searching,
+                          icon = OnlineKind.Movies.icon) {
                     kind = OnlineKind.Movies; searching = false; query = ""; genre = ""; page = 1
                     result = null; load()
                 }
-                TvTabChip(OnlineKind.Series.label, kind == OnlineKind.Series && !searching) {
+                TvTabChip(OnlineKind.Series.label, kind == OnlineKind.Series && !searching,
+                          icon = OnlineKind.Series.icon) {
                     kind = OnlineKind.Series; searching = false; query = ""; genre = ""; page = 1
                     result = null; load()
+                }
+                TvTabChip(OnlineKind.Music.label, kind == OnlineKind.Music,
+                          icon = OnlineKind.Music.icon) {
+                    kind = OnlineKind.Music; searching = false; query = ""; genre = ""; page = 1
+                    result = null; error = null
                 }
                 TvButton("Queue", primary = false) { showQueue = true }
             }
             TvButton("Sign out", primary = false, onClick = onLogout)
         }
 
+        if (kind == OnlineKind.Music) {
+            TvMusicPane(runtime, onPlayOnline)
+        } else {
         // sort + genre chips
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 44.dp),
@@ -226,6 +245,7 @@ fun TvOnlineScreen(
                              enabled = result?.hasMore == true) { page += 1 }
                 }
             }
+        }
         }
     }
 
@@ -379,6 +399,131 @@ private fun OnlineCatalogCard(entry: OnlineCatalogItem) {
             if (entry.dubbed) {
                 Spacer(Modifier.width(6.dp))
                 Text("DUB", color = NexusAccent, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persian music (Radio Javan through the NEXUS relay)
+// ---------------------------------------------------------------------------
+@Composable
+private fun TvMusicPane(
+    runtime: TvRuntime,
+    onPlayOnline: (url: String, kind: String, title: String) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var query by remember { mutableStateOf("") }
+    var tracks by remember { mutableStateOf<List<io.nexus.cinema.core.MusicTrack>>(emptyList()) }
+    var trending by remember { mutableStateOf<List<String>>(emptyList()) }
+    var loading by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var notice by remember { mutableStateOf<String?>(null) }
+
+    fun search() {
+        if (query.trim().length < 2) return
+        loading = true
+        error = null
+        scope.launch {
+            runCatching { runtime.api.musicSearch(query.trim()) }
+                .onSuccess {
+                    tracks = it.items
+                    if (it.items.isEmpty()) error = "No tracks matched."
+                }
+                .onFailure { error = it.message ?: "Music source unreachable" }
+            loading = false
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        runCatching { runtime.api.musicTrending() }.onSuccess { trending = it.terms }
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 44.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(modifier = Modifier.width(430.dp)) {
+                NexusField(query, { query = it }, "Search a Persian song or artist")
+            }
+            TvButton("Search", primary = true, enabled = !loading && query.trim().length >= 2) {
+                search()
+            }
+            if (notice != null) Text(notice ?: "", color = NexusAccent, fontSize = 13.sp)
+        }
+        if (tracks.isEmpty() && trending.isNotEmpty() && !loading) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 44.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                trending.take(6).forEach { term ->
+                    TvTabChip(term, false) { query = term; search() }
+                }
+            }
+        }
+        error?.let {
+            Text(it, color = Color(0xFFFF8A8A), fontSize = 13.sp,
+                 modifier = Modifier.padding(horizontal = 44.dp, vertical = 6.dp))
+        }
+        when {
+            loading -> LoadingState("Searching…")
+            else -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    if (tracks.isEmpty() && error == null) {
+                        Text("Search for a song to start listening.",
+                             color = NexusMuted, fontSize = 14.sp,
+                             modifier = Modifier.padding(44.dp))
+                    }
+                    tracks.take(40).forEach { track ->
+                        TvFocusBox(onClick = {
+                            notice = "Connecting…"
+                            scope.launch {
+                                runCatching { runtime.api.musicSongHls(track.id) }
+                                    .onSuccess { hls ->
+                                        notice = null
+                                        onPlayOnline(
+                                            hls.url, hls.kind.ifBlank { "direct" },
+                                            "${track.artist} - ${track.song}")
+                                    }
+                                    .onFailure { notice = it.message ?: "Could not play" }
+                            }
+                        }) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 44.dp, vertical = 6.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(64.dp)
+                                        .height(64.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(NexusSurfaceHigh),
+                                ) {
+                                    if (track.thumbnail.isNotBlank()) {
+                                        AsyncImage(track.thumbnail, null,
+                                                   contentScale = ContentScale.Crop,
+                                                   modifier = Modifier.fillMaxSize())
+                                    }
+                                }
+                                Spacer(Modifier.width(14.dp))
+                                Column {
+                                    Text(track.song, color = NexusText, fontSize = 16.sp,
+                                         maxLines = 1)
+                                    Text(track.artist, color = NexusMuted, fontSize = 13.sp,
+                                         maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

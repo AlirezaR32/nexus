@@ -4,6 +4,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -34,6 +35,7 @@ sealed class TvScreen {
         val item: MediaItem?,
         val online: TvOnlinePlay? = null,
         val hint: SessionState? = null,
+        val seq: Int = 0,
     ) : TvScreen()
 }
 
@@ -49,6 +51,25 @@ fun TvRoot(store: PrefsTokenStore, onChange: () -> Unit) {
     var screen by remember(baseUrl, token) { mutableStateOf<TvScreen>(initial) }
     val scope = rememberCoroutineScope()
     val runtime = remember(baseUrl) { TvRuntime(store, scope) }
+
+    // Every playback gets a unique instance key. ViewModels live in the
+    // activity-scoped store, so without this a stopped player instance was
+    // returned again when the same title was re-opened: nothing played and
+    // every key press replayed the old frozen state.
+    var playSeq by remember { mutableIntStateOf(0) }
+    fun nextSeq(): Int {
+        playSeq += 1
+        return playSeq
+    }
+    // Session the currently shown player is attached to. Remote-control frames
+    // for THIS session must not rebuild the screen; frames for a new session
+    // (a transfer from the phone) still must.
+    var activePlayerSessionId by remember { mutableStateOf<String?>(null) }
+
+    fun openPlayer(item: MediaItem) {
+        activePlayerSessionId = null
+        screen = TvScreen.Player(item = item, seq = nextSeq())
+    }
 
     LaunchedEffect(token) {
         if (token.isBlank()) return@LaunchedEffect
@@ -92,19 +113,27 @@ fun TvRoot(store: PrefsTokenStore, onChange: () -> Unit) {
             if (session.status != "playing" && session.status != "paused") return@collect
             val fromOther = event.originDeviceId != null && event.originDeviceId != self
             if (!fromOther) return@collect
-            val alreadyHere = (screen as? TvScreen.Player)?.hint?.id == session.id && session.revision <= ((screen as? TvScreen.Player)?.hint?.revision ?: 0L)
-            if (alreadyHere) return@collect
+            // Already playing exactly this session in the current player screen:
+            // the player's own collector applies the frame, do not rebuild.
+            if (screen is TvScreen.Player && activePlayerSessionId == session.id) return@collect
+            val current = screen as? TvScreen.Player
+            val staleHintRepeat = current?.hint?.id == session.id &&
+                session.revision <= (current.hint?.revision ?: 0L)
+            if (staleHintRepeat) return@collect
             val onlineStream = session.online
             if (onlineStream != null && onlineStream.url.isNotBlank()) {
+                activePlayerSessionId = null
                 screen = TvScreen.Player(
                     item = null,
                     online = TvOnlinePlay(onlineStream.url, onlineStream.kind, onlineStream.title),
                     hint = session,
+                    seq = nextSeq(),
                 )
             } else if (session.mediaId > 0) {
                 val item = runCatching { runtime.api.media(session.mediaId) }.getOrNull()
                 if (item != null) {
-                    screen = TvScreen.Player(item = item, hint = session)
+                    activePlayerSessionId = null
+                    screen = TvScreen.Player(item = item, hint = session, seq = nextSeq())
                 }
             }
         }
@@ -167,7 +196,9 @@ fun TvRoot(store: PrefsTokenStore, onChange: () -> Unit) {
         is TvScreen.Online -> TvOnlineScreen(
             runtime = runtime,
             onPlayOnline = { url, kind, title ->
-                screen = TvScreen.Player(item = null, online = TvOnlinePlay(url, kind, title))
+                activePlayerSessionId = null
+                screen = TvScreen.Player(item = null, online = TvOnlinePlay(url, kind, title),
+                                         seq = nextSeq())
             },
             onLogout = ::logout,
         )
@@ -175,7 +206,7 @@ fun TvRoot(store: PrefsTokenStore, onChange: () -> Unit) {
             runtime = runtime,
             item = s.item,
             onBack = { screen = TvScreen.Library },
-            onPlay = { screen = TvScreen.Player(item = it) },
+            onPlay = ::openPlayer,
             onOpenItem = { screen = TvScreen.Detail(it) },
         )
         is TvScreen.Player -> TvPlayerScreen(
@@ -183,11 +214,13 @@ fun TvRoot(store: PrefsTokenStore, onChange: () -> Unit) {
             item = s.item,
             online = s.online,
             hint = s.hint,
-            key = s.hint?.id ?: "player-${s.item?.id ?: s.online?.url?.hashCode() ?: 0}",
+            vmKey = "tvplayer-${s.seq}",
             onExit = {
+                activePlayerSessionId = null
                 screen = if (s.item != null) TvScreen.Detail(s.item) else TvScreen.Library
             },
-            onNext = { screen = TvScreen.Player(item = it) },
+            onNext = ::openPlayer,
+            onSessionAttached = { activePlayerSessionId = it },
         )
     }
 }

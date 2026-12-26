@@ -96,6 +96,7 @@ class PlayerViewModel(
     private val scope = kotlinx.coroutines.MainScope()
     private var lastSentPosition = -1.0
     private var transferred = false
+    private var released = false
     val sessionIdState = MutableStateFlow<String?>(null)
     val errorState = MutableStateFlow<String?>(null)
     var aspect by mutableStateOf("fit")
@@ -307,6 +308,20 @@ class PlayerViewModel(
     }
 
     override fun onCleared() {
+        shutdown()
+    }
+
+    /**
+     * Deterministic teardown. The ViewModel is activity-scoped in this app, so
+     * `onCleared()` would only fire when the whole app closes - after Back the
+     * screen simply leaves composition and the player used to keep decoding
+     * audio in the background. `shutdown()` is called from the composable's
+     * `onDispose` instead: the decoder is released, the periodic sync stops
+     * and the server session is stopped, so playback ends immediately.
+     */
+    fun shutdown() {
+        if (released) return
+        released = true
         if (!transferred) {
             sessionIdState.value?.let { id ->
                 kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
@@ -314,7 +329,8 @@ class PlayerViewModel(
                 }
             }
         }
-        player.release()
+        runCatching { player.stop() }
+        runCatching { player.release() }
         scope.cancel()
     }
 }
@@ -324,6 +340,7 @@ fun PlayerScreen(
     runtime: CinemaRuntime,
     item: MediaItem?,
     online: OnlinePlay? = null,
+    vmKey: String = "player",
     onExit: () -> Unit,
     onNext: (MediaItem) -> Unit,
     onSentToTv: (String) -> Unit,
@@ -331,13 +348,18 @@ fun PlayerScreen(
     val context = LocalContext.current
     val activity = context as? Activity
     val viewModel: PlayerViewModel = viewModel(
-        key = "player-${item?.id ?: online?.url?.hashCode() ?: 0}",
+        key = vmKey,
         factory = object : androidx.lifecycle.ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T =
                 PlayerViewModel(runtime, item, online, context.applicationContext) as T
         },
     )
+    // Kill playback the moment this screen leaves composition (Back press,
+    // bottom-tab switch, transfer to the TV or a new "next episode" screen).
+    DisposableEffect(viewModel) {
+        onDispose { viewModel.shutdown() }
+    }
     val scope = rememberCoroutineScope()
     var controlsVisible by remember { mutableStateOf(true) }
     var position by remember { mutableStateOf(0L) }

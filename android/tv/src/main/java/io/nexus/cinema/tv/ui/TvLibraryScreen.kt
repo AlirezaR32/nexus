@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -24,6 +25,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items as rowItems
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -40,6 +42,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -58,13 +61,18 @@ import io.nexus.cinema.core.NexusField
 import io.nexus.cinema.core.NexusGold
 import io.nexus.cinema.core.NexusMuted
 import io.nexus.cinema.core.NexusText
+import io.nexus.cinema.core.R
 import io.nexus.cinema.core.absoluteBackdrop
 import io.nexus.cinema.core.absolutePoster
 import io.nexus.cinema.tv.TvRuntime
 import kotlinx.coroutines.delay
 
-private enum class TvTab(val label: String) {
-    Home("Home"), Movies("Movies"), Shows("TV Shows"), Genres("Genres"), Search("Search")
+private enum class TvTab(val label: String, val icon: Int) {
+    Home("Home", R.drawable.ic_nexus_crown),
+    Movies("Movies", R.drawable.ic_nexus_reel),
+    Shows("TV Shows", R.drawable.ic_nexus_scroll),
+    Genres("Genres", R.drawable.ic_nexus_gears),
+    Search("Search", R.drawable.ic_nexus_lens),
 }
 
 @Composable
@@ -100,16 +108,15 @@ fun TvLibraryScreen(
                     facets = r.facets
                 }
                 TvTab.Shows -> {
-                    val r = runtime.api.library(kind = "episode", sort = "title", limit = 400)
-                    // One card per series (its first episode).
-                    val seen = mutableSetOf<String>()
-                    items = r.items.filter { it.seriesName.isNotBlank() }
-                        .sortedWith(compareBy({ it.seriesName.lowercase() }, { it.season ?: 0 }, { it.episode ?: 0 }))
-                        .filter { seen.add(it.seriesName.lowercase()) }
+                    // One card per series (server-side grouping with the
+                    // resume/first episode as the card's target).
+                    val r = runtime.api.series(sort = "title", limit = 300)
+                    items = r.items
                     facets = r.facets
                 }
                 TvTab.Genres -> {
-                    val r = runtime.api.library(genre = genre, sort = "rating", limit = 300)
+                    val r = runtime.api.library(kind = "movie", genre = genre,
+                                                sort = "rating", limit = 300)
                     items = r.items
                     facets = r.facets
                 }
@@ -151,7 +158,7 @@ fun TvLibraryScreen(
                 modifier = Modifier.weight(1f),
             ) {
                 TvTab.entries.forEach { t ->
-                    TvTabChip(t.label, t == tab) {
+                    TvTabChip(t.label, t == tab, icon = t.icon) {
                         tab = t
                         if (t != TvTab.Genres) genre = ""
                         if (t == TvTab.Home) feed = null
@@ -471,7 +478,7 @@ private fun TvHero(item: MediaItem, baseUrl: String, onClick: () -> Unit) {
 
 /** D-pad focusable chip for the category tabs (shared with the Online hub). */
 @Composable
-fun TvTabChip(label: String, selected: Boolean, onClick: () -> Unit) {
+fun TvTabChip(label: String, selected: Boolean, icon: Int? = null, onClick: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
     val shape = RoundedCornerShape(20.dp)
     Box(
@@ -492,13 +499,25 @@ fun TvTabChip(label: String, selected: Boolean, onClick: () -> Unit) {
             .padding(horizontal = 16.dp, vertical = 9.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            label,
-            color = if (focused) Color(0xFF04100F) else NexusText,
-            fontSize = 13.sp,
-            fontWeight = if (selected || focused) FontWeight.SemiBold else FontWeight.Normal,
-            maxLines = 1,
-        )
+        Row(verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (icon != null) {
+                Icon(
+                    painter = painterResource(icon),
+                    contentDescription = null,
+                    tint = if (focused) Color(0xFF04100F)
+                           else if (selected) NexusAccent else NexusMuted,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            Text(
+                label,
+                color = if (focused) Color(0xFF04100F) else NexusText,
+                fontSize = 13.sp,
+                fontWeight = if (selected || focused) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 1,
+            )
+        }
     }
 }
 

@@ -161,21 +161,38 @@ data class MediaItem(
     val seasons: List<SeasonGroup> = emptyList(),
     @SerialName("next_episode") val nextEpisode: MediaItem? = null,
     val similar: List<MediaItem> = emptyList(),
+    // Series cards (/series + home feed): a collapsed group of episodes.
+    @SerialName("episode_count") val episodeCount: Int = 0,
+    @SerialName("season_count") val seasonCount: Int = 0,
+    @SerialName("continue_episode") val continueEpisode: MediaItem? = null,
+    @SerialName("has_nfo") val hasNfo: Boolean = false,
     @SerialName("created_at") val createdAt: String? = null,
 ) {
     val displayTitle: String
-        get() = if (kind == "episode" && seriesName.isNotBlank()) {
-            val tag = if (season != null && episode != null) {
-                "S%02dE%02d".format(season, episode)
-            } else ""
-            listOf(seriesName, tag).filter { it.isNotBlank() }.joinToString(" · ")
-        } else title.ifBlank { file.name }
+        get() = when {
+            kind == "series" && seriesName.isNotBlank() -> seriesName
+            kind == "episode" && seriesName.isNotBlank() -> {
+                val tag = if (season != null && episode != null) {
+                    "S%02dE%02d".format(season, episode)
+                } else ""
+                listOf(seriesName, tag).filter { it.isNotBlank() }.joinToString(" · ")
+            }
+            else -> title.ifBlank { file.name }
+        }
 
     /** Sub line for an episode card, e.g. "S01E02 · The title". */
     val episodeLabel: String
         get() = if (season != null && episode != null) {
             "S%02dE%02d".format(season, episode) + if (title.isNotBlank()) " · $title" else ""
         } else title
+
+    /** Badge for a series card, e.g. "2 seasons · 24 episodes". */
+    val seriesLabel: String
+        get() = when {
+            seasonCount > 1 -> "$seasonCount seasons · $episodeCount episodes"
+            episodeCount > 0 -> "$episodeCount episodes"
+            else -> ""
+        }
 }
 
 @Serializable

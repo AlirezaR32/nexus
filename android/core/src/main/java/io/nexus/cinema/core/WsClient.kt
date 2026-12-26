@@ -21,6 +21,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 sealed class WsEvent {
     data class Playback(val session: SessionState, val originDeviceId: String?) : WsEvent()
@@ -65,17 +66,28 @@ class WsClient(
     private var reconnectJob: Job? = null
     private var keepaliveJob: Job? = null
     private var attempt = 0
+    // Watchdog state: half-open sockets (TV sleep, Wi-Fi drop) keep reporting
+    // "Open" while every frame is silently lost. Any received frame refreshes
+    // this timestamp; when nothing arrives for WATCHDOG_S the socket is
+    // cancelled and the normal reconnect flow takes over.
+    private val lastMessageAt = AtomicLong(System.currentTimeMillis())
 
     fun start() {
         if (!active.compareAndSet(false, true)) return
         running.set(true)
+        lastMessageAt.set(System.currentTimeMillis())
         connect()
         keepaliveJob?.cancel()
         keepaliveJob = scope.launch {
             while (isActive) {
-                delay(30_000)
-                if (running.get() && _status.value == WsStatus.Open) {
-                    sendPing()
+                delay(15_000)
+                if (!running.get() || _status.value != WsStatus.Open) continue
+                // App-level ping: the server counts these as activity.
+                val sent = runCatching { sendPing() }.getOrDefault(false)
+                val silentFor = System.currentTimeMillis() - lastMessageAt.get()
+                if (!sent || silentFor > WATCHDOG_S * 1000L) {
+                    // Dead socket: cancel it so onFailure triggers reconnect.
+                    runCatching { socket?.cancel() }
                 }
             }
         }
@@ -138,10 +150,12 @@ class WsClient(
     private val listener = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
             attempt = 0
+            lastMessageAt.set(System.currentTimeMillis())
             _status.value = WsStatus.Open
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
+            lastMessageAt.set(System.currentTimeMillis())
             try {
                 val obj = json.parseToJsonElement(text) as? JsonObject ?: return
                 when (obj["type"]?.let { (it as? JsonPrimitive)?.content }) {
@@ -199,10 +213,17 @@ class WsClient(
         if (!running.get()) return
         if (reconnectJob?.isActive == true) return
         reconnectJob = scope.launch {
-            val backoff = (1000L shl attempt.coerceAtMost(5)).coerceAtMost(30_000L)
+            // 1s, 2s, 4s, 8s, 15s... capped at 15s so a TV waking from sleep
+            // is reconnected quickly instead of waiting half a minute.
+            val backoff = (1000L shl attempt.coerceAtMost(4)).coerceAtMost(15_000L)
             attempt += 1
             delay(backoff)
             if (running.get()) connect()
         }
+    }
+
+    private companion object {
+        /** Max seconds without any inbound frame before we force reconnect. */
+        const val WATCHDOG_S = 75L
     }
 }

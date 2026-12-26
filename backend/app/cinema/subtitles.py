@@ -9,11 +9,13 @@ media folders) and attached to the title through `cinema_media_subtitles`.
 """
 from __future__ import annotations
 
+import contextlib
 import html
 import io
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -325,6 +327,53 @@ def store_selected(db, media: CinemaMedia, provider: str, provider_id: str,
     row.release = (release or "")[:256]
     row.file_name = f"media_{media.id}_{provider}_{re.sub(r'[^A-Za-z0-9_-]', '', provider_id)[:40]}.{ext}"
     (folder / row.file_name).write_text(text, encoding="utf-8")
+    db.commit()
+    return external_dict(row, 0, "/api/cinema/v1")
+
+
+def store_uploaded(db, media: CinemaMedia, filename: str, data: bytes,
+                   language: str = "", label: str = "") -> dict:
+    """Attach a subtitle file picked on a phone (or uploaded from the web).
+
+    The phone chooses a local .srt/.vtt/.ass file, this stores it under the
+    cinema data dir and registers it as an external track, so every device
+    (including the TV) can select it like any other subtitle.
+    """
+    name = (filename or "subtitle.srt").strip()
+    ext = os.path.splitext(name)[1].lower().lstrip(".")
+    if f".{ext}" not in SUBTITLE_EXTS and ext != "txt":
+        raise HTTPException(422, "Only .srt, .vtt, .ass/.ssa or .sub files are supported")
+    if len(data) > MAX_SUB_BYTES:
+        raise HTTPException(413, "Subtitle file is too large")
+    raw, ext2 = _unpack(data, prefer_ext="." + ext if ext else ".srt")
+    text = _decode_text(raw)
+    if ext2 == "sub" and not re.search(r"\d+\s*-->\s*\d+", text[:4000]):
+        ext2 = "srt"
+    lang = _norm_lang(language) if language else "fa"
+    safe_stem = re.sub(r"[^A-Za-z0-9_-]", "", os.path.splitext(name)[0])[:40] or "import"
+    folder = Path(config.CINEMA_SUBTITLE_DIR)
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = int(time.time() * 1000) % 100000000
+    file_name = f"media_{media.id}_upload_{safe_stem}_{stamp}.{ext2}"
+    existing = db.scalar(select(CinemaMediaSubtitle).where(
+        CinemaMediaSubtitle.media_id == media.id,
+        CinemaMediaSubtitle.provider == "upload",
+        CinemaMediaSubtitle.label == (label or name)[:200]))
+    if existing is not None:
+        row = existing
+        old = external_file_path(row)
+        if old is not None:
+            with contextlib.suppress(OSError):
+                old.unlink()
+    else:
+        row = CinemaMediaSubtitle(media_id=media.id, provider="upload",
+                                  provider_id=f"upload-{stamp}", language=lang)
+        db.add(row)
+    row.language = lang
+    row.label = (label or name)[:200]
+    row.release = name[:256]
+    row.file_name = file_name
+    (folder / file_name).write_text(text, encoding="utf-8")
     db.commit()
     return external_dict(row, 0, "/api/cinema/v1")
 

@@ -30,6 +30,7 @@ from sqlalchemy import func, or_, select
 from .. import config
 from ..db import SessionLocal, now
 from ..models import Setting
+from . import nfo as nfo_mod
 from .models import (CinemaCollection, CinemaCollectionItem, CinemaFavorite,
                      CinemaHistory, CinemaMedia, CinemaMediaSubtitle)
 
@@ -61,6 +62,7 @@ _TECH_RE = re.compile(r"(?<![\w])(" + "|".join(
     re.escape(t) for t in sorted(_TECH_TOKENS, key=len, reverse=True)) +
     r")(?![\w])", re.IGNORECASE)
 _YEAR_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
+_URL_RE = re.compile(r"^https?://", re.I)
 _EP_RE = re.compile(
     r"(?<![a-z0-9])(?:s(\d{1,2})[\s._-]*e(\d{1,3})|(\d{1,2})x(\d{1,3}))(?![a-z0-9])",
     re.IGNORECASE)
@@ -87,7 +89,7 @@ _state: dict = {
     "running": False, "started_at": None, "finished_at": None,
     "current_root": "", "roots": [], "scanned": 0, "added": 0, "updated": 0,
     "unchanged": 0, "missing": 0, "errors": 0, "truncated": False,
-    "error": None, "duration_s": None,
+    "nfo": 0, "error": None, "duration_s": None,
 }
 
 
@@ -137,8 +139,8 @@ def start_scan(force: bool = False, roots: list[str] | None = None,
             "running": True, "started_at": time.time(), "finished_at": None,
             "current_root": "", "roots": list(roots or config.CINEMA_ROOTS),
             "scanned": 0, "added": 0, "updated": 0, "unchanged": 0,
-            "missing": 0, "errors": 0, "truncated": False, "error": None,
-            "duration_s": None,
+            "missing": 0, "errors": 0, "truncated": False, "nfo": 0,
+            "error": None, "duration_s": None,
         })
         _thread = threading.Thread(target=_run_scan, args=(force, roots),
                                    name="cinema-scan", daemon=True)
@@ -164,12 +166,14 @@ def _run_scan(force: bool, roots: list[str] | None) -> None:
         for root in target_roots:
             _set(current_root=root)
             seen: set[str] = set()
+            walked: dict[str, tuple[int, int]] = {}
             files = _walk(root)
             if len(files) >= config.CINEMA_SCAN_LIMIT:
                 _set(truncated=True)
             to_probe: list[tuple[str, int, int]] = []
             for path, size, mtime_ns in files[: config.CINEMA_SCAN_LIMIT]:
                 seen.add(path)
+                walked[path] = (size, mtime_ns)
                 old = existing.get(path)
                 if old and not force and old[0] == size and old[1] == mtime_ns:
                     _bump("unchanged")
@@ -177,6 +181,9 @@ def _run_scan(force: bool, roots: list[str] | None) -> None:
                 to_probe.append((path, size, mtime_ns))
             if to_probe:
                 _probe_and_upsert(to_probe, root)
+            # Jellyfin .nfo sidecars: titles, plots, genres and artwork that
+            # cannot be guessed from the filename.
+            _sync_nfo_metadata(walked, root)
             _mark_missing(root, seen, truncated=len(files) >= config.CINEMA_SCAN_LIMIT)
         with _lock:
             _state["missing"] = _state.get("missing", 0)
@@ -344,6 +351,174 @@ def _mark_missing(root: str, seen: set[str], truncated: bool) -> None:
                 changed += 1
         db.commit()
         _bump("missing", changed)
+
+
+# ---------------------------------------------------------------------------
+# Jellyfin .nfo sidecar metadata
+# ---------------------------------------------------------------------------
+def _sync_nfo_metadata(walked: dict[str, tuple[int, int]], root: str) -> None:
+    """Apply `.nfo` metadata to every scanned file whose sidecar changed.
+
+    Steady-state scans are stat-only: work happens when the video file itself
+    was just re-probed (its filename-derived fields were re-applied), when the
+    `.nfo` mtime differs from the stored one, or when a row has never been
+    parsed (older databases / `.nfo` added later than the video).
+    """
+    if not walked:
+        return
+    paths = list(walked.keys())
+    rows: dict[str, CinemaMedia] = {}
+    with SessionLocal() as db:
+        for start in range(0, len(paths), 400):
+            for r in db.scalars(select(CinemaMedia).where(
+                    CinemaMedia.path.in_(paths[start:start + 400]))).all():
+                rows[r.path] = r
+        applied = 0
+        for path, (size, mtime_ns) in walked.items():
+            row = rows.get(path)
+            if row is None:
+                continue  # freshly added row is handled on the next pass
+            try:
+                found = nfo_mod.load_for_video(path, root)
+            except Exception:
+                continue
+            if found is None:
+                continue
+            info = found.get("video")
+            series_info = found.get("series")
+            video_changed = row.mtime_ns != mtime_ns
+            if info is not None:
+                nfo_changed = (row.nfo_mtime_ns != found["mtime_ns"] or
+                               not row.nfo_path)
+            else:
+                nfo_changed = bool(row.nfo_path)
+            # Series artwork inheritance: an episode without its own `.nfo`
+            # still gets the `tvshow.nfo` poster until it has cover art.
+            series_art_needed = series_info is not None and (
+                not row.cover_path or _is_nfo_art(row.cover_path))
+            if not (video_changed or nfo_changed or series_art_needed):
+                continue
+            _apply_nfo_row(row, found, root)
+            applied += 1
+        if applied:
+            db.commit()
+    if applied:
+        _bump("nfo", applied)
+
+
+def _apply_nfo_row(row: CinemaMedia, found: dict, root: str) -> None:
+    """Write one parsed `.nfo` result (video + series) into a media row."""
+    info = found.get("video")
+    series_info = found.get("series")
+    if info is None:
+        # No per-video sidecar. When a `tvshow.nfo` exists, still inherit the
+        # series artwork; otherwise forget a vanished link.
+        if series_info is not None:
+            _apply_series_art(row, series_info)
+        else:
+            row.nfo_path = ""
+            row.nfo_mtime_ns = 0
+        return
+    row.nfo_path = info["nfo_path"]
+    row.nfo_mtime_ns = found["mtime_ns"]
+    if info.get("title"):
+        row.title = _clamp(info["title"], 256)
+        row.sort_title = _sort_key(row.title)
+    if info.get("kind") == "episode":
+        row.kind = "episode"
+        show = info.get("showtitle") or (series_info or {}).get("title") or ""
+        if show:
+            row.series_name = _clamp(show, 256)
+    if info.get("season") is not None:
+        row.season = info["season"]
+    if info.get("episode") is not None:
+        row.episode = info["episode"]
+    if info.get("year"):
+        row.year = info["year"]
+    if info.get("plot"):
+        row.overview = info["plot"][:4000]
+    if info.get("genres"):
+        row.genres = "|" + "|".join(g.strip().lower()[:64]
+                                    for g in info["genres"][:14] if g.strip()) + "|"
+    if info.get("countries"):
+        row.countries = "|" + "|".join(c.strip().lower()[:64]
+                                       for c in info["countries"][:8] if c.strip()) + "|"
+    if info.get("directors"):
+        row.director = ", ".join(dict.fromkeys(info["directors"]))[:256]
+    if info.get("cast"):
+        row.cast_json = json.dumps(info["cast"], ensure_ascii=False)
+    if info.get("rating") is not None:
+        row.rating = info["rating"]
+    if info.get("imdb_id"):
+        row.imdb_id = info["imdb_id"]
+    if info.get("tmdb_id"):
+        row.tmdb_id = info["tmdb_id"]
+    # Artwork: the episode's own thumbs first; when they cannot be resolved
+    # (missing local file / dead URL) fall back to the `tvshow.nfo` poster.
+    nfo_dir = os.path.dirname(info["nfo_path"])
+    poster = (info["thumbs"]["posters"] or [""])[0]
+    fanart = (info["thumbs"]["fanarts"] or [""])[0]
+    poster_path = _nfo_artwork(poster, nfo_dir, "poster", info["nfo_path"])
+    fanart_path = _nfo_artwork(fanart, nfo_dir, "backdrop", info["nfo_path"])
+    if series_info is not None:
+        series_dir = os.path.dirname(series_info["nfo_path"])
+        if not poster_path:
+            poster_path = _nfo_artwork(
+                (series_info["thumbs"]["posters"] or [""])[0], series_dir,
+                "poster", series_info["nfo_path"])
+        if not fanart_path:
+            fanart_path = _nfo_artwork(
+                (series_info["thumbs"]["fanarts"] or [""])[0], series_dir,
+                "backdrop", series_info["nfo_path"])
+    if poster_path and (not row.cover_path or _is_nfo_art(row.cover_path)):
+        row.cover_path = poster_path
+    if fanart_path and (not row.backdrop_path or _is_nfo_art(row.backdrop_path)):
+        row.backdrop_path = fanart_path
+    row.updated_at = now()
+
+
+def _apply_series_art(row: CinemaMedia, series_info: dict) -> None:
+    """Give an episode the series poster/backdrop from `tvshow.nfo`."""
+    nfo_dir = os.path.dirname(series_info["nfo_path"])
+    poster = (series_info["thumbs"]["posters"] or [""])[0]
+    fanart = (series_info["thumbs"]["fanarts"] or [""])[0]
+    poster_path = _nfo_artwork(poster, nfo_dir, "poster", series_info["nfo_path"])
+    if poster_path and (not row.cover_path or _is_nfo_art(row.cover_path)):
+        row.cover_path = poster_path
+    fanart_path = _nfo_artwork(fanart, nfo_dir, "backdrop", series_info["nfo_path"])
+    if fanart_path and (not row.backdrop_path or _is_nfo_art(row.backdrop_path)):
+        row.backdrop_path = fanart_path
+
+
+def _is_nfo_art(path: str) -> bool:
+    """Artwork downloaded by this module (safe to refresh on later scans)."""
+    return os.path.basename(path or "").startswith("nfo_")
+
+
+def _nfo_artwork(ref: str, nfo_dir: str, kind: str, cache_key: str) -> str:
+    """Resolve one `<thumb>` reference to a local file path.
+
+    Local relative paths are used as-is; URLs are downloaded once into the
+    NEXUS data directory under a deterministic name (repeat scans reuse the
+    cached file). Returns "" when the reference cannot be resolved.
+    """
+    ref = (ref or "").strip()
+    if not ref:
+        return ""
+    local = nfo_mod.resolve_local_thumb(ref, nfo_dir)
+    if local:
+        return local
+    if not _URL_RE.match(ref):
+        return ""
+    ext = ".jpg"
+    tail = ref.split("?")[0].rsplit(".", 1)
+    if len(tail) == 2 and tail[1].lower() in ("jpg", "jpeg", "png", "webp"):
+        ext = "." + tail[1].lower()
+    dest_dir = config.CINEMA_POSTER_DIR if kind == "poster" else config.CINEMA_BACKDROP_DIR
+    dest = Path(dest_dir) / (nfo_mod.artwork_cache_name(cache_key, kind) + ext)
+    if dest.is_file() and dest.stat().st_size > 0:
+        return str(dest)
+    return str(dest) if _download(ref, dest) else ""
 
 
 # ---------------------------------------------------------------------------
@@ -744,6 +919,7 @@ def media_dict(row: CinemaMedia, prefix: str = "/api/cinema/v1",
         "remux_url": f"{prefix}/media/{row.id}/remux",
         "subtitles": subs,
         "audio_tracks": tracks,
+        "has_nfo": bool(row.nfo_path),
         "file": {
             "name": os.path.basename(row.path),
             "size": row.size,

@@ -164,13 +164,17 @@ fun MediaCard(
             horizontalArrangement = Arrangement.spacedBy(5.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (item.kind == "series" && item.seriesLabel.isNotBlank()) {
+                Text(item.seriesLabel, color = NexusMuted, fontSize = 10.sp)
+            }
             if (item.year != null) {
                 Text("${item.year}", color = NexusMuted, fontSize = 10.sp)
             }
             if (item.rating != null) {
                 Text("★ ${Format.rating(item.rating)}", color = NexusGold, fontSize = 10.sp)
             }
-            if (item.durationSeconds != null && item.durationSeconds > 0) {
+            if (item.kind != "series" &&
+                item.durationSeconds != null && item.durationSeconds > 0) {
                 Text(Format.duration(item.durationSeconds), color = NexusMuted, fontSize = 10.sp)
             }
         }
